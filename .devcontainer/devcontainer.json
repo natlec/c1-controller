@@ -7,11 +7,16 @@
     // The webcam. It must be plugged in when the container starts; after
     // replugging it, restart the container.
     "--device=/dev/video0",
-    "--device=/dev/video1"
+    "--device=/dev/video1",
+    // Raw USB access (character major 189), for loading firmware into the
+    // camera. A rule plus the mount below, because the camera gets a new
+    // device node each time it reboots.
+    "--device-cgroup-rule=c 189:* rmw"
   ],
   // The host's Wayland socket, so `cargo run` opens a window on the desktop.
   "mounts": [
-    "source=${localEnv:XDG_RUNTIME_DIR}/${localEnv:WAYLAND_DISPLAY:wayland-0},target=/run/user/0/wayland-0,type=bind"
+    "source=${localEnv:XDG_RUNTIME_DIR}/${localEnv:WAYLAND_DISPLAY:wayland-0},target=/run/user/0/wayland-0,type=bind",
+    "source=/dev/bus/usb,target=/dev/bus/usb,type=bind"
   ],
   "containerEnv": {
     "XDG_RUNTIME_DIR": "/run/user/0",
