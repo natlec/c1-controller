@@ -44,6 +44,8 @@ impl Camera {
     }
 
     fn opal_1080p(initial_control: Vec<u8>) -> Self {
+        // The sensor's 1080p mode, the only faster one, stops the firmware
+        // with a fatal error on the IMX582 revision of the camera.
         const RESOLUTION_4K: i32 = 2;
         const ROTATE_180: i32 = 3; // the sensor is mounted upside down
         Self {
@@ -202,7 +204,7 @@ fn camera_properties(camera: &Camera) -> Vec<u8> {
     nop::sint(&mut out, -1); // still width
     nop::sint(&mut out, -1); // still height
     nop::sint(&mut out, camera.resolution.into());
-    nop::float(&mut out, 30.0); // frames per second
+    nop::float(&mut out, 30.0); // frames per second, the most this sensor mode gives
     nop::float(&mut out, -1.0); // sensor crop x: centred
     nop::float(&mut out, -1.0); // sensor crop y: centred
     nop::boolean(&mut out, true); // preview keeps aspect ratio
