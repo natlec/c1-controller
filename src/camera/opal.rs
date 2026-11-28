@@ -5,8 +5,10 @@
 //! product ID at each stage, and with a new device number each time.
 
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use super::pipeline;
+use super::rpc::{self, Value};
 use super::xlink::Link;
 use crate::usbfs::{self, Device};
 
@@ -59,21 +61,40 @@ pub fn reboot_to_bootloader(device: &Device) -> io::Result<()> {
 /// also takes commands that rewrite the camera's flash, so this is the only
 /// one this program ever sends.
 const USB_ROM_BOOT: [u8; 4] = 0u32.to_le_bytes();
-const KEEPALIVE: [u8; 4] = [0; 4];
 
-/// Tell the bootloader to hand over to the boot ROM. Keep the returned link
-/// open until the camera has left the bus: a bootloader whose host hangs up
-/// straight away ignores the command.
-pub fn enter_boot_rom(bootloader: &Device) -> io::Result<Link> {
+/// Tell the bootloader to hand over to the boot ROM, and stay on the link
+/// until the camera leaves the bus. `Ok` means it left; the caller should
+/// then look for the boot ROM.
+///
+/// Staying matters: after acknowledging the command the bootloader asks the
+/// host to release the packet, and one that gets no reply restarts itself as
+/// a bootloader instead.
+pub fn enter_boot_rom(bootloader: &Device) -> io::Result<()> {
     let pipe = usbfs::open(bootloader)?.claim_bulk(0)?;
     let mut link = Link::connect(pipe, Duration::from_secs(3))?;
-    // Feeding the watchdog once is a courtesy; the command works without.
-    if let Ok(watchdog) = link.open_stream("__watchdog", 64) {
-        let _ = link.write(watchdog, &KEEPALIVE, Duration::from_secs(1));
-    }
+    // Feeding the watchdog is a courtesy; the command works without.
+    let _ = link.open_watchdog(64);
     let commands = link.open_stream("__bootloader", 5 << 20)?;
-    link.write(commands, &USB_ROM_BOOT, Duration::from_secs(2))?;
-    Ok(link)
+
+    let mut result = link.write(commands, &USB_ROM_BOOT, Duration::from_secs(2));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while result.is_ok() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        result = link.keep_alive();
+    }
+    match result {
+        // The link dying under us is the camera leaving.
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ESHUTDOWN | libc::ENODEV | libc::EPROTO)
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+        Ok(()) => Err(io::ErrorKind::TimedOut.into()),
+    }
 }
 
 /// Send a boot image to the boot ROM, which starts it once the last byte
@@ -91,16 +112,76 @@ pub fn upload(rom: &Device, image: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Check that the DepthAI firmware answers on its link.
-pub fn connect(firmware: &Device) -> io::Result<Link> {
-    let pipe = usbfs::open(firmware)?.claim_bulk(0)?;
-    Link::connect(pipe, Duration::from_secs(3))
+/// The camera running a pipeline on the DepthAI firmware.
+pub struct Session {
+    link: Link,
+    rpc: u32,
+    control: u32,
+}
+
+impl Session {
+    /// Connect to freshly loaded firmware and start the webcam pipeline.
+    /// Takes about half a second. The camera streams until the session is
+    /// dropped or [`Session::keep_alive`] stops being called.
+    pub fn start(firmware: &Device, camera: &pipeline::Camera) -> io::Result<Self> {
+        let pipe = usbfs::open(firmware)?.claim_bulk(0)?;
+        let mut link = Link::connect(pipe, Duration::from_secs(3))?;
+        link.open_watchdog(128)?;
+        let rpc = link.open_stream("__rpc_main", 5 << 20)?;
+        let control = link.open_stream("control", 5 << 20)?;
+        let mut session = Self { link, rpc, control };
+
+        session.send(pipeline::schema_request(camera), "setPipelineSchema")?;
+        // The reply is `[1, 2, 1, [built, message]]`.
+        let built = session.call("buildPipeline", Vec::new())?;
+        if built.get(4..6) != Some(&[0x92, 0xc3]) {
+            return Err(failure("buildPipeline", built.get(6..).unwrap_or_default()));
+        }
+        session.call("startPipeline", Vec::new())?;
+        Ok(session)
+    }
+
+    /// Call a firmware function and return its reply, which is msgpack.
+    pub fn call(&mut self, name: &str, arguments: Vec<Value>) -> io::Result<Vec<u8>> {
+        self.send(rpc::request(name, arguments), name)
+    }
+
+    fn send(&mut self, request: Vec<u8>, name: &str) -> io::Result<Vec<u8>> {
+        self.link.write(self.rpc, &request, Duration::from_secs(3))?;
+        let reply = self.link.read(self.rpc, Duration::from_secs(15))?;
+        if !rpc::succeeded(&reply) {
+            return Err(failure(name, reply.get(4..).unwrap_or_default()));
+        }
+        Ok(reply)
+    }
+
+    /// Feed the camera's watchdog. Call this about twice a second.
+    pub fn keep_alive(&mut self) -> io::Result<()> {
+        self.link.keep_alive()
+    }
+
+    /// The oldest line of the firmware's log not yet taken.
+    pub fn take_log(&mut self) -> Option<String> {
+        self.link.take_log()
+    }
+}
+
+/// An error carrying whatever text the firmware's reply holds.
+fn failure(name: &str, reply: &[u8]) -> io::Error {
+    let text: String = reply
+        .iter()
+        .filter(|byte| byte.is_ascii_graphic() || **byte == b' ')
+        .map(|&byte| char::from(byte))
+        .collect();
+    io::Error::other(format!("the camera refused {name}: {text}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use crate::camera::{control, depthai, uvc};
+    use crate::v4l2::{self, Pod};
+    use std::os::fd::AsRawFd;
 
     fn device(product: u16, version: u16) -> Device {
         Device {
@@ -163,32 +244,38 @@ mod tests {
         assert!(returned, "the camera did not return to its factory app");
     }
 
-    /// Needs a camera and the firmware file (see `firmware::path`):
-    /// `cargo test -- --ignored --nocapture loads_firmware`.
-    ///
-    /// Takes the camera through every stage, checks that the firmware
-    /// answers, and then sends it back to its factory app. Interrupts its
-    /// video for about 20 seconds.
-    #[test]
-    #[ignore = "loads firmware into a connected Opal C1"]
-    fn loads_firmware_and_returns_to_factory() {
-        let start = Instant::now();
-        let at = || start.elapsed().as_secs_f32();
-        let wait_for = |wanted: Stage, seconds: u64| {
-            let deadline = Instant::now() + Duration::from_secs(seconds);
-            loop {
-                match find() {
-                    Some((stage, device)) if stage == wanted => return Some(device),
-                    _ if Instant::now() > deadline => return None,
-                    _ => std::thread::sleep(Duration::from_millis(50)),
-                }
+    fn wait_for(wanted: Stage, seconds: u64) -> Option<Device> {
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        loop {
+            match find() {
+                Some((stage, device)) if stage == wanted => return Some(device),
+                _ if Instant::now() > deadline => return None,
+                _ => std::thread::sleep(Duration::from_millis(50)),
             }
-        };
+        }
+    }
 
+    /// Sends a camera that is running the firmware back to its factory app
+    /// when a hardware test ends, however it ends.
+    struct Restore;
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some((Stage::Firmware, device)) = find() {
+                let _ = reboot_to_bootloader(&device);
+            }
+        }
+    }
+
+    /// Take a camera in its factory state through every stage until it runs
+    /// the firmware.
+    fn boot_firmware(start: Instant) -> Device {
+        let at = || start.elapsed().as_secs_f32();
         let path = crate::firmware::path().expect("no home directory");
-        let firmware = crate::firmware::load(&path).expect("firmware file missing or not the pinned build");
-        let image = super::super::depthai::boot_image(&firmware);
-        eprintln!("+{:.2} s: firmware verified, image is {} bytes", at(), image.len());
+        let mut firmware = crate::firmware::load(&path).expect("firmware file missing or not the pinned build");
+        let patched = depthai::patch_frame_sizes(&mut firmware);
+        let image = depthai::boot_image(&firmware);
+        eprintln!("+{:.2} s: firmware verified, {patched} frame sizes patched", at());
 
         let (first, camera) = find().expect("no Opal C1 connected");
         assert_eq!(first, Stage::Factory, "start with the camera in its factory state");
@@ -196,26 +283,18 @@ mod tests {
         let bootloader = wait_for(Stage::Bootloader, 6).expect("no bootloader appeared");
         eprintln!("+{:.2} s: {bootloader:x?}", at());
 
-        // The device takes a moment to register its interfaces. Stop asking
-        // once it has left: it may act on the command without answering.
-        let mut link = None;
-        while link.is_none() && find().is_some_and(|(_, device)| device == bootloader) {
+        // Ask again for as long as the same bootloader is still there.
+        while find().is_some_and(|(_, device)| device == bootloader) {
             match enter_boot_rom(&bootloader) {
-                Ok(open) => link = Some(open),
+                Ok(()) => break,
                 Err(error) => {
-                    eprintln!("+{:.2} s: no answer yet: {error:?}", at());
+                    eprintln!("+{:.2} s: bootloader: {error:?}", at());
                     std::thread::sleep(Duration::from_millis(250));
                 }
             }
         }
-        if let Some(link) = &mut link {
-            eprintln!("+{:.2} s: command acknowledged", at());
-            while let Some((stream, data)) = link.take_received() {
-                eprintln!("  bootloader wrote on {:?}: {data:02x?}", link.stream_name(stream));
-            }
-        }
+        eprintln!("+{:.2} s: bootloader left the bus", at());
         let rom = wait_for(Stage::BootRom, 6);
-        drop(link);
         let rom = rom.expect("the camera did not enter its boot ROM");
         eprintln!("+{:.2} s: {rom:x?}", at());
 
@@ -229,36 +308,128 @@ mod tests {
             sent = upload(&rom, &image);
         }
         eprintln!("+{:.2} s: upload: {sent:?}", at());
-
         let running = wait_for(Stage::Firmware, 10).expect("the camera did not start the firmware");
         eprintln!("+{:.2} s: {running:x?}", at());
-        let mut link = connect(&running);
+        running
+    }
+
+    /// Needs a camera and the firmware file (see `firmware::path`):
+    /// `cargo test -- --ignored --nocapture streams_video`.
+    ///
+    /// Loads the firmware, starts the pipeline, reads five seconds of video
+    /// and sends the camera back to its factory app. Set `C1_FRAME_DUMP` to
+    /// a path to keep one frame's brightness plane (1920 × 1080 bytes).
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn starts_pipeline_and_streams_video() {
+        let start = Instant::now();
+        let at = || start.elapsed().as_secs_f32();
+        let running = boot_firmware(start);
+        let _restore = Restore;
+
+        let settings = crate::settings::Settings::default();
+        let camera = pipeline::Camera::opal(control::initial(&settings));
+        let mut session = Session::start(&running, &camera).expect("the pipeline did not start");
+        eprintln!("+{:.2} s: pipeline started", at());
+        let sensors = session.call("getCameraSensorNames", Vec::new());
+        eprintln!(
+            "+{:.2} s: sensors: {:?}",
+            at(),
+            sensors.map(|reply| String::from_utf8_lossy(&reply).into_owned())
+        );
+
+        let mut nodes = Vec::new();
         for _ in 0..20 {
-            if link.is_ok() {
+            nodes = uvc::discover();
+            if !nodes.is_empty() {
                 break;
             }
-            eprintln!("+{:.2} s: firmware link: {:?}", at(), link.as_ref().err());
+            session
+                .keep_alive()
+                .expect("link lost while waiting for the video node");
             std::thread::sleep(Duration::from_millis(250));
-            link = connect(&running);
         }
-        match &mut link {
-            Ok(link) => {
-                eprintln!("+{:.2} s: firmware answered the ping", at());
-                while let Some((stream, data)) = link.take_received() {
-                    let name = link.stream_name(stream).map(str::to_string);
-                    eprintln!("  firmware wrote on {name:?}: {}", String::from_utf8_lossy(&data));
+        eprintln!("+{:.2} s: video nodes: {nodes:?}", at());
+        let (_, node) = nodes.first().expect("no video node appeared");
+
+        let file = v4l2::open(node).expect("could not open the video node");
+        let fd = file.as_raw_fd();
+        let mut pix = v4l2::PixFormat::zeroed();
+        (pix.width, pix.height, pix.pixelformat) = (1920, 1080, v4l2::PIX_FMT_NV12);
+        let mut format = v4l2::Format::capture(pix);
+        v4l2::ioctl(fd, &v4l2::S_FMT, &mut format).expect("format refused");
+        let pix = format.pix();
+        eprintln!(
+            "+{:.2} s: format {} x {}, stride {}",
+            at(),
+            pix.width,
+            pix.height,
+            pix.bytesperline
+        );
+        let mut request = v4l2::RequestBuffers::zeroed();
+        (request.count, request.type_, request.memory) = (3, v4l2::BUF_TYPE_VIDEO_CAPTURE, v4l2::MEMORY_MMAP);
+        v4l2::ioctl(fd, &v4l2::REQBUFS, &mut request).expect("no buffers");
+        let mut buffers = Vec::new();
+        for index in 0..request.count {
+            let mut buffer = v4l2::Buffer::mmap_capture(index);
+            v4l2::ioctl(fd, &v4l2::QUERYBUF, &mut buffer).unwrap();
+            buffers.push(v4l2::Mapping::new(&file, buffer.offset(), buffer.length as usize).unwrap());
+            v4l2::ioctl(fd, &v4l2::QBUF, &mut buffer).unwrap();
+        }
+        let mut stream = v4l2::BUF_TYPE_VIDEO_CAPTURE as i32;
+        v4l2::ioctl(fd, &v4l2::STREAMON, &mut stream).expect("stream did not start");
+        eprintln!("+{:.2} s: stream on", at());
+
+        let (mut frames, mut bad, mut first_frame, mut brightness) = (0, 0, None, 0.0);
+        let capture = Instant::now();
+        let mut fed = Instant::now();
+        while capture.elapsed() < Duration::from_secs(5) {
+            if fed.elapsed() > Duration::from_millis(400) {
+                session.keep_alive().expect("link lost while streaming");
+                fed = Instant::now();
+                while let Some(line) = session.take_log() {
+                    eprintln!("  firmware: {line}");
                 }
             }
-            Err(error) => eprintln!("+{:.2} s: firmware never answered: {error:?}", at()),
+            if !v4l2::wait_readable(fd, 100).expect("video node failed") {
+                continue;
+            }
+            let mut buffer = v4l2::Buffer::mmap_capture(0);
+            if v4l2::ioctl(fd, &v4l2::DQBUF, &mut buffer).is_err() {
+                continue;
+            }
+            if buffer.flags & v4l2::BUF_FLAG_ERROR != 0 {
+                bad += 1;
+            } else {
+                frames += 1;
+                first_frame.get_or_insert(at());
+                // Keep a frame from after exposure has settled.
+                if frames == 90 {
+                    let data = buffers[buffer.index as usize].bytes(buffer.bytesused as usize);
+                    let rows = data.chunks(pix.bytesperline as usize).take(1080);
+                    let luma: Vec<u8> = rows.flat_map(|row| &row[..1920]).copied().collect();
+                    brightness = luma.iter().map(|&y| f64::from(y)).sum::<f64>() / luma.len() as f64;
+                    if let Some(path) = std::env::var_os("C1_FRAME_DUMP") {
+                        std::fs::write(path, &luma).unwrap();
+                    }
+                }
+            }
+            v4l2::ioctl(fd, &v4l2::QBUF, &mut buffer).unwrap();
         }
-        let answered = link.is_ok();
-        drop(link);
+        let _ = v4l2::ioctl(fd, &v4l2::STREAMOFF, &mut stream);
+        drop(buffers);
+        drop(file);
+        eprintln!(
+            "+{:.2} s: {frames} good frames and {bad} bad in 5 s, first at {first_frame:?}, mean brightness {brightness:.0}",
+            at()
+        );
 
+        drop(session);
         eprintln!("+{:.2} s: reboot request: {:?}", at(), reboot_to_bootloader(&running));
         match wait_for(Stage::Factory, 45) {
             Some(factory) => eprintln!("+{:.2} s: back in the factory app: {factory:x?}", at()),
             None => panic!("still {:?}; unplug the camera to restore it", find()),
         }
-        assert!(answered, "the firmware did not answer on its link");
+        assert!(frames > 100, "expected about 150 frames, got {frames}");
     }
 }

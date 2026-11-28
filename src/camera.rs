@@ -17,7 +17,16 @@ mod demo;
 mod depthai;
 // Not used until the firmware-loading backend exists.
 #[allow(dead_code)]
+mod nop;
+// Not used until the firmware-loading backend exists.
+#[allow(dead_code)]
 mod opal;
+// Not used until the firmware-loading backend exists.
+#[allow(dead_code)]
+mod pipeline;
+// Not used until the firmware-loading backend exists.
+#[allow(dead_code)]
+mod rpc;
 mod uvc;
 // Not used until the firmware-loading backend exists.
 #[allow(dead_code)]

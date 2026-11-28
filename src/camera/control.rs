@@ -6,6 +6,7 @@
 //! use its reference bytes. The camera ignores a message with one wrong
 //! byte, so change nothing here without a reference to check against.
 
+use super::nop::{structure, uint};
 use crate::settings::{Settings, WHITE_BALANCE_MAX, WHITE_BALANCE_MIN};
 
 // Bit positions in the command mask.
@@ -23,28 +24,30 @@ const MESSAGE_TYPE_CAMERA_CONTROL: u32 = 5;
 /// Autofocus on, or autofocus off with the lens at the saved position.
 pub fn focus(settings: &Settings) -> Vec<u8> {
     let mut message = Message::default();
-    message.commands |= 1 << AF_MODE;
-    if settings.auto_focus {
-        message.focus_mode = AF_CONTINUOUS_VIDEO;
-    } else {
-        message.focus_mode = AF_OFF;
-        message.commands |= 1 << MOVE_LENS;
-        message.lens_position = settings.lens_position;
-    }
+    message.set_focus(settings);
     message.encode()
 }
 
 /// Automatic white balance, or the saved manual value.
 pub fn white_balance(settings: &Settings) -> Vec<u8> {
     let mut message = Message::default();
-    if settings.auto_white_balance {
-        message.commands |= 1 << AWB_MODE;
-        message.white_balance_mode = AWB_AUTO;
-    } else {
-        message.commands |= 1 << WB_COLOR_TEMP;
-        message.white_balance = settings.white_balance.clamp(WHITE_BALANCE_MIN, WHITE_BALANCE_MAX);
-    }
+    message.set_white_balance(settings);
     message.encode()
+}
+
+/// Both settings as the bare structure a pipeline takes for the camera's
+/// starting state.
+pub fn initial(settings: &Settings) -> Vec<u8> {
+    let mut message = Message::default();
+    message.set_focus(settings);
+    message.set_white_balance(settings);
+    message.structure()
+}
+
+/// The structure with no commands in it.
+#[cfg(test)]
+pub fn untouched() -> Vec<u8> {
+    Message::default().structure()
 }
 
 /// The fields of `RawCameraControl` this app sets. The firmware only reads
@@ -70,7 +73,29 @@ impl Default for Message {
 }
 
 impl Message {
-    fn encode(&self) -> Vec<u8> {
+    fn set_focus(&mut self, settings: &Settings) {
+        self.commands |= 1 << AF_MODE;
+        if settings.auto_focus {
+            self.focus_mode = AF_CONTINUOUS_VIDEO;
+        } else {
+            self.focus_mode = AF_OFF;
+            self.commands |= 1 << MOVE_LENS;
+            self.lens_position = settings.lens_position;
+        }
+    }
+
+    fn set_white_balance(&mut self, settings: &Settings) {
+        if settings.auto_white_balance {
+            self.commands |= 1 << AWB_MODE;
+            self.white_balance_mode = AWB_AUTO;
+        } else {
+            self.commands |= 1 << WB_COLOR_TEMP;
+            self.white_balance = settings.white_balance.clamp(WHITE_BALANCE_MIN, WHITE_BALANCE_MAX);
+        }
+    }
+
+    /// `RawCameraControl` in libnop encoding.
+    fn structure(&self) -> Vec<u8> {
         let mut out = Vec::new();
         structure(&mut out, 29);
         uint(&mut out, self.commands);
@@ -88,35 +113,17 @@ impl Message {
         zeros(&mut out, 15); // scene mode through to colour denoise
         uint(&mut out, self.white_balance.into());
         zeros(&mut out, 2); // low power frame counts
+        out
+    }
 
+    /// The structure as a message: followed by its type and length.
+    fn encode(&self) -> Vec<u8> {
+        let mut out = self.structure();
         let length = out.len() as u32;
         out.extend_from_slice(&MESSAGE_TYPE_CAMERA_CONTROL.to_le_bytes());
         out.extend_from_slice(&length.to_le_bytes());
         out
     }
-}
-
-/// libnop unsigned integer: the shortest of five little-endian encodings.
-fn uint(out: &mut Vec<u8>, value: u64) {
-    if let Ok(v) = u8::try_from(value) {
-        if v >= 0x80 {
-            out.push(0x80);
-        }
-        out.push(v);
-    } else if let Ok(v) = u16::try_from(value) {
-        out.push(0x81);
-        out.extend_from_slice(&v.to_le_bytes());
-    } else if let Ok(v) = u32::try_from(value) {
-        out.push(0x82);
-        out.extend_from_slice(&v.to_le_bytes());
-    } else {
-        out.push(0x83);
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-}
-
-fn structure(out: &mut Vec<u8>, members: u8) {
-    out.extend_from_slice(&[0xb9, members]);
 }
 
 /// Members left at zero. Zero is one byte in every integer and boolean type.

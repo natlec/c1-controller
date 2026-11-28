@@ -33,6 +33,9 @@ const RESPONSE: i32 = 8;
 const LAST_EVENT: i32 = RESET + RESPONSE;
 
 const ACKNOWLEDGED: u32 = 1;
+const KEEPALIVE: [u8; 4] = [0; 4];
+/// Lines of the device's log kept before the oldest is dropped.
+const MAX_LOG: usize = 64;
 const FIRST_ID: i32 = 0x0b;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -93,6 +96,11 @@ pub struct Link {
     streams: Vec<(String, u32)>,
     /// Packets the device wrote, oldest first, as `(stream, data)`.
     received: VecDeque<(u32, Vec<u8>)>,
+    /// What the device printed on its log stream, oldest first.
+    log: VecDeque<String>,
+    /// The stream the device's watchdog is fed on, once opened.
+    watchdog: Option<u32>,
+    started: Instant,
 }
 
 impl Link {
@@ -103,6 +111,9 @@ impl Link {
             next_id: FIRST_ID,
             streams: Vec::new(),
             received: VecDeque::new(),
+            log: VecDeque::new(),
+            watchdog: None,
+            started: Instant::now(),
         };
         link.exchange(Header::new(PING), &[], timeout)?;
         Ok(link)
@@ -136,9 +147,44 @@ impl Link {
         Ok(())
     }
 
-    /// The oldest packet the device has written, with its stream number.
-    pub fn take_received(&mut self) -> Option<(u32, Vec<u8>)> {
-        self.received.pop_front()
+    /// Open the stream the device's watchdog listens on. From then on
+    /// [`Link::keep_alive`] must be called about twice a second, or the
+    /// device restarts itself.
+    pub fn open_watchdog(&mut self, size: u32) -> io::Result<()> {
+        self.watchdog = Some(self.open_stream("__watchdog", size)?);
+        self.keep_alive()
+    }
+
+    /// Feed the watchdog, and deal with anything the device has sent since
+    /// the last call.
+    pub fn keep_alive(&mut self) -> io::Result<()> {
+        match self.watchdog {
+            Some(stream) => self.write(stream, &KEEPALIVE, Duration::from_secs(1)),
+            None => self.exchange(Header::new(PING), &[], Duration::from_secs(1)).map(drop),
+        }
+    }
+
+    /// Wait for the device to write a packet on `stream`. The watchdog is
+    /// kept fed meanwhile.
+    pub fn read(&mut self, stream: u32, timeout: Duration) -> io::Result<Vec<u8>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            // The device's packets are collected while one of our own
+            // requests is answered, so asking is how we listen.
+            self.keep_alive()?;
+            if let Some(index) = self.received.iter().position(|(from, _)| *from == stream) {
+                return Ok(self.received.remove(index).map(|(_, data)| data).unwrap_or_default());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The oldest line of the device's log not yet taken.
+    pub fn take_log(&mut self) -> Option<String> {
+        self.log.pop_front()
     }
 
     pub fn stream_name(&self, stream: u32) -> Option<&str> {
@@ -203,10 +249,33 @@ impl Link {
                 reply.stream = request.stream;
                 reply.size = request.size;
                 self.send(&reply, &[], Duration::ZERO)?;
-                if self.received.len() == MAX_RECEIVED {
-                    self.received.pop_front();
+                match self.stream_name(request.stream) {
+                    Some("__timesync") => {
+                        // The device asks what time it is here: any steady
+                        // clock, as seconds then nanoseconds.
+                        let now = self.started.elapsed();
+                        let mut time = [0; 16];
+                        time[..8].copy_from_slice(&now.as_secs().to_le_bytes());
+                        time[8..].copy_from_slice(&u64::from(now.subsec_nanos()).to_le_bytes());
+                        let mut answer = Header::new(WRITE);
+                        answer.id = self.take_id();
+                        answer.stream = request.stream;
+                        answer.size = time.len() as u32;
+                        self.send(&answer, &time, Duration::ZERO)?;
+                    }
+                    Some("__log") => {
+                        if self.log.len() == MAX_LOG {
+                            self.log.pop_front();
+                        }
+                        self.log.push_back(printable(&data));
+                    }
+                    _ => {
+                        if self.received.len() == MAX_RECEIVED {
+                            self.received.pop_front();
+                        }
+                        self.received.push_back((request.stream, data));
+                    }
                 }
-                self.received.push_back((request.stream, data));
                 // Tell the device it can free its copy.
                 let mut release = Header::new(READ_RELEASE);
                 release.id = self.take_id();
@@ -257,6 +326,15 @@ impl Link {
     }
 }
 
+/// The readable words in a log packet, which is text among binary fields.
+fn printable(data: &[u8]) -> String {
+    let words = data
+        .split(|byte| !byte.is_ascii_graphic())
+        .filter(|word| !word.is_empty());
+    let words: Vec<_> = words.map(String::from_utf8_lossy).collect();
+    words.join(" ")
+}
+
 fn refused() -> io::Error {
     io::Error::from_raw_os_error(libc::ECONNREFUSED)
 }
@@ -292,5 +370,11 @@ mod tests {
         // No terminator and not UTF-8: still decodes.
         bytes[8..72].fill(0xff);
         assert_eq!(Header::decode(&bytes).name.chars().count(), 64);
+    }
+
+    #[test]
+    fn log_packets_keep_only_their_text() {
+        assert_eq!(printable(b"\x01\x00UvcDevice_Start\x00\xff ok\n"), "UvcDevice_Start ok");
+        assert_eq!(printable(&[0, 1, 2]), "");
     }
 }
