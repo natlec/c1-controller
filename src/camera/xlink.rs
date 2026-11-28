@@ -216,11 +216,6 @@ impl Link {
         self.log.pop_front()
     }
 
-    /// Stream names and numbers, for diagnosis.
-    pub fn streams(&self) -> &[(String, u32)] {
-        &self.streams
-    }
-
     pub fn stream_name(&self, stream: u32) -> Option<&str> {
         let (name, _) = self.streams.iter().find(|(_, number)| *number == stream)?;
         Some(name)

@@ -8,33 +8,21 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-// Not used until the firmware-loading backend exists.
-#[allow(dead_code)]
+mod c1;
 mod control;
 mod demo;
-// Not used until the firmware-loading backend exists.
-#[allow(dead_code)]
 mod depthai;
-// Not used until the firmware-loading backend exists.
-#[allow(dead_code)]
 mod nop;
-// Not used until the firmware-loading backend exists.
-#[allow(dead_code)]
 mod opal;
-// Not used until the firmware-loading backend exists.
-#[allow(dead_code)]
 mod pipeline;
-// Not used until the firmware-loading backend exists.
-#[allow(dead_code)]
 mod rpc;
 mod uvc;
-// Not used until the firmware-loading backend exists.
-#[allow(dead_code)]
 mod xlink;
 
 /// Section a control is shown under.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Group {
+    Firmware,
     Focus,
     Exposure,
     WhiteBalance,
@@ -45,6 +33,7 @@ pub enum Group {
 impl Group {
     pub fn title(self) -> &'static str {
         match self {
+            Group::Firmware => "Firmware",
             Group::Focus => "Focus",
             Group::Exposure => "Exposure",
             Group::WhiteBalance => "White Balance",
@@ -94,6 +83,23 @@ pub trait Camera {
 
     /// The V4L2 node the picture can be read from, if there is one.
     fn video_device(&self) -> Option<&Path>;
+
+    /// Called a few times a second. True when the camera has changed on its
+    /// own (finished starting, say) and its controls and video device should
+    /// be read again.
+    fn poll(&mut self) -> bool {
+        false
+    }
+
+    /// A line for the user while the camera is busy and cannot be used.
+    fn status(&self) -> Option<String> {
+        None
+    }
+
+    /// Something that went wrong in the background, reported once.
+    fn take_error(&mut self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -104,11 +110,21 @@ pub struct CameraInfo {
 
 #[derive(Clone, PartialEq, Debug)]
 enum Source {
+    Opal,
     Uvc(PathBuf),
     Demo,
 }
 
-/// Connected cameras, Opal first.
+impl CameraInfo {
+    /// Whether the camera should stay open when the list of cameras is
+    /// read again. The C1's video node comes and goes as it changes boot
+    /// stage, and reopening it would interrupt that.
+    pub fn stays_open(&self) -> bool {
+        self.source == Source::Opal
+    }
+}
+
+/// Connected cameras, the Opal C1 first.
 pub fn discover() -> Vec<CameraInfo> {
     if std::env::var_os("C1_CONTROL_DEMO").is_some() {
         return vec![CameraInfo {
@@ -116,19 +132,29 @@ pub fn discover() -> Vec<CameraInfo> {
             source: Source::Demo,
         }];
     }
-    let mut found: Vec<CameraInfo> = uvc::discover()
+    // The C1 is found on USB, where it stays visible while it has no video
+    // node. Its own entry replaces the plain webcam one.
+    let opal = c1::present();
+    let mut found = Vec::new();
+    if opal {
+        found.push(CameraInfo {
+            name: c1::NAME.into(),
+            source: Source::Opal,
+        });
+    }
+    let webcams = uvc::discover()
         .into_iter()
-        .map(|(name, path)| CameraInfo {
-            name,
-            source: Source::Uvc(path),
-        })
-        .collect();
-    found.sort_by_key(|c| !c.name.to_lowercase().contains("opal"));
+        .filter(|(name, _)| !(opal && name.contains(c1::NAME)));
+    found.extend(webcams.map(|(name, path)| CameraInfo {
+        name,
+        source: Source::Uvc(path),
+    }));
     found
 }
 
 pub fn open(info: &CameraInfo) -> io::Result<Box<dyn Camera>> {
     Ok(match &info.source {
+        Source::Opal => Box::new(c1::C1Camera::open()?),
         Source::Uvc(path) => Box::new(uvc::UvcCamera::open(path)?),
         Source::Demo => Box::new(demo::DemoCamera::new()),
     })

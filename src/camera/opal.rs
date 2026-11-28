@@ -111,6 +111,46 @@ pub fn upload(rom: &Device, image: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Take the camera from whatever stage it is in to running the firmware in
+/// `image`, which takes about three seconds. Returns the running device.
+pub fn load_firmware(image: &[u8]) -> io::Result<Device> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let pause = || std::thread::sleep(Duration::from_millis(50));
+    // The device that was told to reboot. The one that runs the new
+    // firmware has a different number.
+    let mut left = None;
+    loop {
+        match find() {
+            Some((Stage::Factory | Stage::Firmware, device)) if left.as_ref() != Some(&device) => {
+                reboot_to_bootloader(&device)?;
+                left = Some(device);
+            }
+            // A stage that has only just appeared can refuse its first
+            // transfers; the loop comes round again.
+            Some((Stage::Bootloader, device)) => drop(enter_boot_rom(&device)),
+            Some((Stage::BootRom, device)) => match upload(&device, image) {
+                Ok(()) => break,
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Err(error),
+                Err(_) => {}
+            },
+            _ => {}
+        }
+        if Instant::now() > deadline {
+            return Err(io::Error::other(
+                "the camera did not reach its boot ROM; unplug it and plug it back in",
+            ));
+        }
+        pause();
+    }
+    loop {
+        match find() {
+            Some((Stage::Firmware, device)) if left.as_ref() != Some(&device) => return Ok(device),
+            _ if Instant::now() > deadline => return Err(io::Error::other("the camera did not start the firmware")),
+            _ => pause(),
+        }
+    }
+}
+
 /// The camera running a pipeline on the DepthAI firmware.
 pub struct Session {
     link: Link,
@@ -166,11 +206,6 @@ impl Session {
     /// here.
     pub fn idle(&mut self, duration: Duration) -> io::Result<()> {
         self.link.idle(duration)
-    }
-
-    /// Stream names and numbers, for diagnosis.
-    pub fn streams(&self) -> &[(String, u32)] {
-        self.link.streams()
     }
 
     /// The oldest line of the firmware's log not yet taken.
@@ -281,8 +316,7 @@ mod tests {
         }
     }
 
-    /// Take a camera in its factory state through every stage until it runs
-    /// the firmware.
+    /// Take a camera in its factory state to running the firmware.
     fn boot_firmware(start: Instant) -> Device {
         let at = || start.elapsed().as_secs_f32();
         let path = crate::firmware::path().expect("no home directory");
@@ -290,39 +324,9 @@ mod tests {
         let patched = depthai::patch_frame_sizes(&mut firmware);
         let image = depthai::boot_image(&firmware);
         eprintln!("+{:.2} s: firmware verified, {patched} frame sizes patched", at());
-
-        let (first, camera) = find().expect("no Opal C1 connected");
+        let (first, _) = find().expect("no Opal C1 connected");
         assert_eq!(first, Stage::Factory, "start with the camera in its factory state");
-        eprintln!("+{:.2} s: reboot request: {:?}", at(), reboot_to_bootloader(&camera));
-        let bootloader = wait_for(Stage::Bootloader, 6).expect("no bootloader appeared");
-        eprintln!("+{:.2} s: {bootloader:x?}", at());
-
-        // Ask again for as long as the same bootloader is still there.
-        while find().is_some_and(|(_, device)| device == bootloader) {
-            match enter_boot_rom(&bootloader) {
-                Ok(()) => break,
-                Err(error) => {
-                    eprintln!("+{:.2} s: bootloader: {error:?}", at());
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-            }
-        }
-        eprintln!("+{:.2} s: bootloader left the bus", at());
-        let rom = wait_for(Stage::BootRom, 6);
-        let rom = rom.expect("the camera did not enter its boot ROM");
-        eprintln!("+{:.2} s: {rom:x?}", at());
-
-        let mut sent = upload(&rom, &image);
-        for _ in 0..12 {
-            if sent.is_ok() || find().is_none_or(|(_, device)| device != rom) {
-                break;
-            }
-            eprintln!("+{:.2} s: upload: {sent:?}", at());
-            std::thread::sleep(Duration::from_millis(250));
-            sent = upload(&rom, &image);
-        }
-        eprintln!("+{:.2} s: upload: {sent:?}", at());
-        let running = wait_for(Stage::Firmware, 10).expect("the camera did not start the firmware");
+        let running = load_firmware(&image).expect("the firmware did not load");
         eprintln!("+{:.2} s: {running:x?}", at());
         running
     }
@@ -543,7 +547,6 @@ mod tests {
         let automatic = Settings::default();
         let camera = pipeline::Camera::opal(control::initial(&automatic));
         let session = Session::start(&running, &camera).expect("the pipeline did not start");
-        eprintln!("  streams: {:?}", session.streams());
         let worker = Worker::start(session);
         eprintln!("+{:.2} s: pipeline started", at());
         for _ in 0..20 {

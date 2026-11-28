@@ -46,6 +46,8 @@ struct Ui {
     preview_row: adw::SwitchRow,
 
     cameras: RefCell<Vec<CameraInfo>>,
+    /// The entry of `cameras` that `camera` was opened from.
+    current: RefCell<Option<CameraInfo>>,
     camera: RefCell<Option<Box<dyn Camera>>>,
     modes: RefCell<Vec<Mode>>,
     groups: RefCell<Vec<(Group, adw::PreferencesGroup)>>,
@@ -74,6 +76,9 @@ pub fn build(app: &adw::Application) {
     let keep = RefCell::new(Some(ui.clone()));
     ui.window.connect_close_request(move |_| {
         if let Some(ui) = keep.take() {
+            // Letting go of a camera can take a moment (the C1 is handed
+            // back to its factory mode), so get the window out of the way.
+            ui.window.set_visible(false);
             ui.preview.take();
             ui.camera.take();
         }
@@ -181,6 +186,7 @@ impl Ui {
             mode_row,
             preview_row,
             cameras: RefCell::default(),
+            current: RefCell::default(),
             camera: RefCell::default(),
             modes: RefCell::default(),
             groups: RefCell::default(),
@@ -246,6 +252,16 @@ impl Ui {
             });
         }
         ui._monitor.replace(monitor);
+
+        // Follow a camera that changes state on its own.
+        let weak = Rc::downgrade(ui);
+        glib::timeout_add_local(Duration::from_millis(300), move || match weak.upgrade() {
+            Some(ui) => {
+                ui.poll();
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
+        });
     }
 
     fn toast(&self, text: &str) {
@@ -271,21 +287,57 @@ impl Ui {
     }
 
     fn rescan(self: &Rc<Self>) {
+        // A camera that is busy restarting drops out of the list for a
+        // moment. Look again once it has settled.
+        let busy = self
+            .camera
+            .borrow()
+            .as_ref()
+            .is_some_and(|camera| camera.status().is_some());
+        if busy {
+            return self.schedule_rescan();
+        }
         let cameras = camera::discover();
         let names: Vec<&str> = cameras.iter().map(|c| c.name.as_str()).collect();
+        let current = self.current.borrow().clone().filter(CameraInfo::stays_open);
+        let kept = cameras.iter().position(|c| Some(c) == current.as_ref());
 
         self.syncing.set(true);
         self.camera_list.set_model(Some(&gtk::StringList::new(&names)));
         self.camera_list.set_visible(cameras.len() > 1);
+        if let Some(index) = kept {
+            self.camera_list.set_selected(index as u32);
+        }
         self.syncing.set(false);
 
         self.cameras.replace(cameras);
-        self.open_camera(0);
+        if kept.is_none() {
+            self.open_camera(0);
+        }
+    }
+
+    /// Catch up with a camera that has changed state by itself.
+    fn poll(self: &Rc<Self>) {
+        let news = self
+            .camera
+            .borrow_mut()
+            .as_mut()
+            .map(|camera| (camera.poll(), camera.take_error()));
+        let Some((changed, error)) = news else { return };
+        if let Some(error) = error {
+            self.toast(&error);
+        }
+        if changed {
+            self.load_modes();
+            self.refresh();
+            self.restart_preview();
+        }
     }
 
     fn open_camera(self: &Rc<Self>, index: usize) {
         self.preview.take();
         self.camera.take();
+        self.current.take();
 
         let info = self.cameras.borrow().get(index).cloned();
         let opened = info.as_ref().map(camera::open);
@@ -302,7 +354,22 @@ impl Ui {
             }
         };
 
-        let modes = camera.video_device().map(preview::modes).unwrap_or_default();
+        self.current.replace(info);
+        self.camera.replace(Some(camera));
+        self.load_modes();
+        self.rebuild_controls();
+        self.restart_preview();
+        self.pages.set_visible_child_name("camera");
+    }
+
+    /// Fill the resolution list from the camera's video device.
+    fn load_modes(&self) {
+        let path = self
+            .camera
+            .borrow()
+            .as_ref()
+            .and_then(|c| c.video_device().map(|p| p.to_path_buf()));
+        let modes = path.as_deref().map(preview::modes).unwrap_or_default();
         let labels: Vec<String> = modes.iter().map(Mode::label).collect();
         let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
         let preferred = modes.iter().position(|m| m.height == 1080).unwrap_or(0);
@@ -312,12 +379,7 @@ impl Ui {
         self.mode_row.set_selected(preferred as u32);
         self.mode_row.set_sensitive(!modes.is_empty());
         self.syncing.set(false);
-
         self.modes.replace(modes);
-        self.camera.replace(Some(camera));
-        self.rebuild_controls();
-        self.restart_preview();
-        self.pages.set_visible_child_name("camera");
     }
 
     // ---- controls ------------------------------------------------------
@@ -574,13 +636,12 @@ impl Ui {
         if !self.preview_row.is_active() {
             return self.show_message("Preview is off");
         }
-        let path = self
-            .camera
-            .borrow()
-            .as_ref()
-            .and_then(|c| c.video_device().map(|p| p.to_path_buf()));
+        let (path, status) = match self.camera.borrow().as_ref() {
+            Some(camera) => (camera.video_device().map(|p| p.to_path_buf()), camera.status()),
+            None => (None, None),
+        };
         let Some(path) = path else {
-            return self.show_message("This camera has no preview");
+            return self.show_message(status.as_deref().unwrap_or("This camera has no preview"));
         };
         let mode = self.modes.borrow().get(self.mode_row.selected() as usize).copied();
         let Some(mode) = mode else {

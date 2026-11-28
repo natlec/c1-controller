@@ -4,25 +4,33 @@ A small libadwaita control panel for the first-generation Opal C1 webcam on
 Linux. Written in Rust, packaged as a Flatpak.
 
 It talks to the camera through the kernel's standard webcam interface (V4L2),
-so the camera's stock firmware is left untouched. It also works with any other
-UVC webcam.
+and works with any other UVC webcam too. For focus and white balance, which
+the C1's factory firmware keeps locked, it can load the DepthAI firmware into
+the camera's memory, as Opal's own application did. Nothing is written to the
+camera's flash: switching the option off, closing the app or unplugging the
+camera brings the factory behaviour back.
 
 ## Features
 
-The app shows whatever controls the camera reports. On an Opal C1 with stock the
-firmware that is expected to be:
+The app shows whatever controls the camera reports, and for an Opal C1 adds
+an **Unlock Focus and White Balance** switch.
 
-| Area | Status |
-|---|---|
-| Exposure mode, exposure time, gain, anti-flicker | Adjustable |
-| Brightness, contrast, saturation, hue, sharpness | Adjustable |
-| Preview at 720p, 1080p, 1440p or 4K | Works; frames above 1080p are shown at half size |
-| Autofocus on/off, manual focus | Shown but locked by the firmware |
-| White balance | Shown but locked by the firmware |
+| Area | Factory mode | Unlocked |
+|---|---|---|
+| Brightness, contrast, saturation, hue, sharpness | Adjustable | Listed by the camera; not yet checked |
+| Autofocus on/off, manual focus | Locked | Adjustable |
+| White balance, automatic or manual | Locked | Adjustable |
+| Preview | 720p to 4K; frames above 1080p are shown at half size | 1080p |
 
-The original Opal Composer application would set focus and white balance by
-loading firmware into the camera over a private USB channel. That is planned
-as a second backend (see [Adding a backend](#adding-a-backend)).
+Unlocking takes about three seconds, during which the camera restarts and
+other apps lose its picture. Locking again takes about thirteen. Focus and
+white balance choices are saved in `~/.config/c1-controller/settings`.
+
+Unlocking needs the firmware file
+`depthai-device-openvino-2021.4-26f3d76548489ac14bc1c8ea9ef5ffc842e8adf7.cmd`
+in `~/.local/share/c1-controller/`. It is one member of Luxonis's
+[device firmware archive](https://artifacts.luxonis.com/artifactory/luxonis-myriad-snapshot-local/depthai-device-side/26f3d76548489ac14bc1c8ea9ef5ffc842e8adf7/depthai-device-fwp-26f3d76548489ac14bc1c8ea9ef5ffc842e8adf7.tar.xz).
+The app checks its SHA-256 and refuses any other file.
 
 ## Build & Install Flatpak
 
@@ -56,9 +64,16 @@ cargo test
 cargo clippy
 ```
 
-The container has no display or camera, so run the app on the host: either
-through the Flatpak above, or directly with
-`sudo dnf install cargo gtk4-devel libadwaita-devel && cargo run --release`.
+The container is given the host's Wayland socket, the camera's video nodes
+and raw USB access, so `cargo run` opens the app on the desktop. The camera
+must be plugged in when the container starts.
+
+Tests that need a camera are marked `#[ignore]`. They restart the camera and
+leave it in its factory mode:
+
+```sh
+cargo test -- --ignored --nocapture
+```
 
 To look at the UI without a camera, start it with `C1_CONTROL_DEMO=1`. The
 demo camera mimics a stock Opal C1.
@@ -66,33 +81,45 @@ demo camera mimics a stock Opal C1.
 ## Permissions
 
 The Flatpak has display access and `--device=all`, which it needs to open
-`/dev/video*`. It has no network, no home directory access and no D-Bus
-services.
+`/dev/video*` and, for unlocking, the camera's node under `/dev/bus/usb`. It
+has no network, no home directory access and no D-Bus services.
+
+Outside the devcontainer, unlocking also needs permission to open the
+camera's USB node, which a udev rule on the host grants:
+
+```
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="03e7", ATTR{idProduct}=="f63b|f63c|f63d|2485", TAG+="uaccess"
+```
 
 ## Source Layout
 
 | File | Purpose |
 |---|---|
-| `src/v4l2.rs` | Kernel interface. All `unsafe` code is here; each ioctl is tied to its struct type, and tests check the layouts against the kernel headers. |
+| `src/v4l2.rs` | Kernel webcam interface. Its `unsafe` code is all here; each ioctl is tied to its struct type, and tests check the layouts against the kernel headers. |
 | `src/camera.rs` | The `Camera` trait and the `Control` type the UI is built from. |
 | `src/camera/uvc.rs` | Standard webcam controls. |
+| `src/camera/c1.rs` | The Opal C1: webcam controls plus the unlock switch, with a worker thread for the camera's private USB channel. |
+| `src/camera/opal.rs` | The C1's boot stages, firmware loading and the running session. |
+| `src/camera/xlink.rs` | XLink, the link protocol the firmware and bootloader speak. |
+| `src/camera/depthai.rs`, `pipeline.rs`, `rpc.rs`, `nop.rs`, `control.rs` | What is sent over the link: boot image, pipeline, calls and control messages, each checked against reference bytes. |
+| `src/usbfs.rs` | Raw USB through the kernel's usbfs, with the rest of the `unsafe` code. |
+| `src/firmware.rs`, `src/settings.rs` | The pinned firmware file; saved focus and white balance. |
 | `src/camera/demo.rs` | Pretend camera for UI work. |
 | `src/preview.rs`, `src/convert.rs` | Capture thread and NV12/YUYV to RGB conversion. |
 | `src/window.rs` | The window. It knows only the `Camera` trait. |
 
-## Adding a Backend
+## Backend
 
 The window builds one row per `Control` returned by a `Camera` and calls
-`Camera::set` when a row changes. A firmware-loading engine for the C1 (a Rust
-port of [c1-tune](https://github.com/ryankirkman/c1-tune-omarchy), for
-example) fits in as:
+`Camera::set` when a row changes. Another way of talking to a camera fits in
+as:
 
-1. a new module `src/camera/xlink.rs` implementing `Camera`, returning
-   controls such as focus and white balance in the existing groups;
+1. a new module under `src/camera/` implementing `Camera`;
 2. a new `Source` variant in `src/camera.rs`, listed by `discover()` and
    created by `open()`.
 
-That engine still presents the camera as a normal webcam, so
-`video_device()` returns its `/dev/video*` node and the preview is unchanged.
-Slow work such as the firmware upload belongs on the backend's own thread;
-see the note on the `Camera` trait.
+Slow work belongs on the backend's own thread, with `Camera::poll` telling
+the window when to look again; `src/camera/c1.rs` is the example.
+
+The C1's protocol follows [c1-tune](https://github.com/ryankirkman/c1-tune-omarchy)
+by Ryan Kirkman (MIT licence), whose reference bytes the tests use.
