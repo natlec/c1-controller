@@ -11,6 +11,7 @@ libc = "0.2"
 # Already in the tree through glib; used to hand preview frames to the UI thread
 futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false }
+sha2 = "0.11.2"
 
 [profile.release]
 opt-level = 2

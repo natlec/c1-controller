@@ -14,8 +14,14 @@ mod control;
 mod demo;
 // Not used until the firmware-loading backend exists.
 #[allow(dead_code)]
+mod depthai;
+// Not used until the firmware-loading backend exists.
+#[allow(dead_code)]
 mod opal;
 mod uvc;
+// Not used until the firmware-loading backend exists.
+#[allow(dead_code)]
+mod xlink;
 
 /// Section a control is shown under.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
