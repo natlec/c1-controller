@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::opal::{self, NotRestored, Session};
 use super::uvc::{self, UvcCamera};
@@ -416,7 +416,17 @@ enum Ended {
     Closed,
     /// The firmware has to start again with these settings.
     Restart(Settings),
+    /// The camera stopped answering, having been asked for these settings.
+    Lost(io::Error, Settings),
 }
+
+/// How many times running a camera that drops out is started again before
+/// the user is told, and how long it has to run for the count to start
+/// afresh.
+const REVIVALS: u32 = 2;
+const STEADY_AFTER: Duration = Duration::from_secs(60);
+/// How many times firmware that starts without its camera is loaded.
+const START_ATTEMPTS: u32 = 3;
 
 fn work(commands: &Receiver<Command>, shared: &Mutex<Shared>, cancel: &gio::Cancellable) {
     loop {
@@ -426,12 +436,27 @@ fn work(commands: &Receiver<Command>, shared: &Mutex<Shared>, cancel: &gio::Canc
             Ok(_) => continue,
             Err(_) => return,
         };
+        let mut revivals = 0;
         let ended = loop {
             lock(shared).state = State::Busy(STARTING);
+            let began = Instant::now();
             let image = firmware_image(shared, download, cancel, settings.size());
             match image.and_then(|image| unlocked(commands, shared, settings, &image)) {
                 // Handed back already; load it again the new way.
                 Ok(Ended::Restart(changed)) if !cancel.is_cancelled() => settings = changed,
+                // The firmware can restart itself. Bring it back as it was,
+                // unless it keeps happening or the app is closing.
+                Ok(Ended::Lost(error, last)) => {
+                    if began.elapsed() >= STEADY_AFTER {
+                        revivals = 0;
+                    }
+                    if revivals == REVIVALS || cancel.is_cancelled() {
+                        break Err(io::Error::new(error.kind(), format!("it stopped answering ({error})")));
+                    }
+                    revivals += 1;
+                    eprintln!("c1-controller: the camera stopped answering ({error}); starting it again");
+                    settings = last;
+                }
                 ended => break ended,
             }
         };
@@ -441,26 +466,49 @@ fn work(commands: &Receiver<Command>, shared: &Mutex<Shared>, cancel: &gio::Canc
             opal::leave_firmware();
             return;
         }
-        lock(shared).state = State::Busy(RETURNING);
+        {
+            // Say what went wrong straight away. Seeing the camera back to
+            // its factory mode takes a while yet.
+            let mut shared = lock(shared);
+            shared.state = State::Busy(RETURNING);
+            if let Err(error) = &ended {
+                let message = format!("Couldn't unlock the camera: {error}");
+                // Also where it can be found afterwards: a toast is gone in
+                // seconds, and this ends up in the terminal or the journal.
+                eprintln!("c1-controller: {message}");
+                shared.error = Some(message);
+            }
+        }
         // Waits until the factory app has stayed up for a few seconds, so
         // the switch cannot be flipped again while it is still starting.
-        let mut restored = opal::restore_factory();
-        if restored == Err(NotRestored::Restarting) {
+        // Unless the app is closing: then the camera is handed back and the
+        // rest is left to it.
+        let closing = || cancel.is_cancelled();
+        let mut restored = opal::restore_factory_unless(closing);
+        if restored == Err(NotRestored::Restarting) && !closing() {
             // It was handed back badly at some point; do it over.
             if let Ok(image) = firmware_image(shared, false, cancel, Settings::default().size()) {
                 lock(shared).state = State::Busy(RETURNING);
                 restored = opal::repair(&image);
             }
         }
+        if closing() {
+            return;
+        }
         let mut shared = lock(shared);
         shared.state = State::Factory;
         let replug = "Unplug it and plug it back in.";
-        shared.error = match (ended, restored) {
-            (_, Err(NotRestored::Restarting)) => Some(format!("The camera keeps restarting. {replug}")),
-            (_, Err(_)) => Some(format!("The camera didn't return to its factory mode. {replug}")),
-            (Err(error), Ok(_)) => Some(format!("Couldn't unlock the camera: {error}")),
-            (Ok(_), Ok(_)) => None,
+        let trouble = match restored {
+            Ok(_) => None,
+            Err(NotRestored::Restarting) => Some(format!("The camera keeps restarting. {replug}")),
+            Err(reason) => Some(format!(
+                "The camera didn't return to its factory mode ({reason:?}). {replug}"
+            )),
         };
+        if let Some(message) = trouble {
+            eprintln!("c1-controller: {message}");
+            shared.error = Some(message);
+        }
     }
 }
 
@@ -500,11 +548,7 @@ fn unlocked(
     settings: Settings,
     image: &[u8],
 ) -> io::Result<Ended> {
-    let device = opal::load_firmware(image).map_err(|error| match error.kind() {
-        io::ErrorKind::PermissionDenied => io::Error::other("no permission to use its USB channel"),
-        _ => error,
-    })?;
-    let mut session = Session::start(&device, &settings)?;
+    let (device, mut session) = start(image, &settings)?;
     {
         let mut shared = lock(shared);
         shared.state = State::Unlocked;
@@ -516,7 +560,29 @@ fn unlocked(
     // Whether it was asked to stop or lost the camera, hand it back the
     // way that leaves its factory app working.
     opal::hand_back(&device, Some(&mut session));
-    ended
+    Ok(ended.unwrap_or_else(|error| Ended::Lost(error, session.settings())))
+}
+
+/// Load the firmware and start its pipeline, again if it comes up without
+/// its camera side.
+fn start(image: &[u8], settings: &Settings) -> io::Result<(crate::usbfs::Device, Session)> {
+    let mut attempt = 1;
+    loop {
+        let device = opal::load_firmware(image).map_err(|error| match error.kind() {
+            io::ErrorKind::PermissionDenied => io::Error::other("no permission to use its USB channel"),
+            _ => io::Error::new(error.kind(), format!("loading the firmware: {error}")),
+        })?;
+        match Session::start(&device, settings) {
+            Err(error) if opal::stalled(&error) && attempt < START_ATTEMPTS => {
+                eprintln!("c1-controller: {error} (attempt {attempt}); loading it again");
+                attempt += 1;
+                // The loader catches it in its bootloader, so the factory
+                // app never runs on the way.
+                let _ = opal::reboot_to_bootloader(&device);
+            }
+            started => return started.map(|session| (device, session)),
+        }
+    }
 }
 
 /// Keep a session going, passing on changes, until told to stop.
@@ -545,7 +611,6 @@ fn attend(commands: &Receiver<Command>, session: &mut Session) -> io::Result<End
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     fn shown(camera: &mut C1Camera, id: u32) -> bool {
         camera.controls().unwrap().iter().any(|control| control.id == id)
@@ -939,6 +1004,490 @@ mod tests {
         });
         assert_eq!(value(&mut camera, UNLOCK).value, 1);
         eprintln!("+{:.2} s: started up and unlocked", at());
+        drop(camera);
+        finish(start);
+    }
+
+    /// Something watching the camera's video the way the app's preview
+    /// does: streaming whenever there is a video device, and catching up
+    /// with a change a moment after it happens, as the window does.
+    struct Viewer {
+        stream: Option<(PathBuf, uvc::Stream)>,
+        /// When the camera's video device was first seen to differ.
+        changed: Option<Instant>,
+        frames: usize,
+    }
+
+    impl Viewer {
+        const LAG: Duration = Duration::from_millis(400);
+
+        fn new() -> Self {
+            Self {
+                stream: None,
+                changed: None,
+                frames: 0,
+            }
+        }
+
+        fn follow(&mut self, device: Option<&Path>) {
+            let watching = self.stream.as_ref().map(|(path, _)| path.as_path());
+            if watching != device {
+                let since = *self.changed.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Self::LAG {
+                    self.stream = None;
+                    self.changed = None;
+                    self.stream = device.and_then(|path| Some((path.to_path_buf(), uvc::Stream::start(path).ok()?)));
+                }
+            } else {
+                self.changed = None;
+            }
+            if let Some((_, stream)) = &self.stream {
+                while stream.skip_frame() {
+                    self.frames += 1;
+                }
+            }
+        }
+
+        /// Frames seen since the last call.
+        fn take_frames(&mut self) -> usize {
+            std::mem::take(&mut self.frames)
+        }
+    }
+
+    /// `wait`, with a viewer watching throughout.
+    fn wait_watched(camera: &mut C1Camera, viewer: &mut Viewer, seconds: u64, done: impl Fn(&mut C1Camera) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        loop {
+            viewer.follow(camera.video_device());
+            if done(camera) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out; status {:?}", camera.status());
+            assert_eq!(camera.take_error(), None);
+            camera.poll();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture with_video_running`.
+    ///
+    /// Everything the window can ask for, with video being watched the
+    /// whole time as the app's own preview does: unlocking from a streaming
+    /// factory camera, changing the output size twice, locking, unlocking
+    /// again and quitting. Nothing may fail, video must return after each
+    /// change, and quitting must be quick. About 80 seconds.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn every_change_works_with_video_running() {
+        let start = Instant::now();
+        let at = || start.elapsed().as_secs_f32();
+        let ready = |camera: &mut C1Camera| camera.status().is_none() && camera.video_device().is_some();
+        let mut camera = open();
+        let mut viewer = Viewer::new();
+        // Watch for a while and say how much video came.
+        let watch = |camera: &mut C1Camera, viewer: &mut Viewer, label: &str| {
+            viewer.take_frames();
+            let until = Instant::now() + Duration::from_secs(2);
+            wait_watched(camera, viewer, 5, |_| Instant::now() >= until);
+            let frames = viewer.take_frames();
+            eprintln!("+{:.2} s: {label}: {frames} frames in 2 s", at());
+            assert!(frames > 30, "{label}: only {frames} frames in 2 s");
+        };
+        watch(&mut camera, &mut viewer, "factory");
+
+        camera.set(UNLOCK, 1).unwrap();
+        assert!(
+            camera.take_prompt().is_none(),
+            "this test needs the firmware file in place"
+        );
+        wait_watched(&mut camera, &mut viewer, 5, |camera| camera.status().is_some());
+        wait_watched(&mut camera, &mut viewer, 40, ready);
+        assert_eq!(value(&mut camera, UNLOCK).value, 1);
+        watch(&mut camera, &mut viewer, "unlocked");
+
+        for height in [2160, 720] {
+            camera.set(RESOLUTION, height).unwrap();
+            wait_watched(&mut camera, &mut viewer, 5, |camera| camera.status().is_some());
+            wait_watched(&mut camera, &mut viewer, 40, ready);
+            assert_eq!(value(&mut camera, RESOLUTION).value, height);
+            watch(&mut camera, &mut viewer, &format!("at {height}"));
+        }
+
+        camera.set(UNLOCK, 0).unwrap();
+        wait_watched(&mut camera, &mut viewer, 5, |camera| camera.status().is_some());
+        wait_watched(&mut camera, &mut viewer, 60, ready);
+        assert_eq!(value(&mut camera, UNLOCK).value, 0);
+        watch(&mut camera, &mut viewer, "locked again");
+
+        camera.set(UNLOCK, 1).unwrap();
+        wait_watched(&mut camera, &mut viewer, 5, |camera| camera.status().is_some());
+        wait_watched(&mut camera, &mut viewer, 40, ready);
+        watch(&mut camera, &mut viewer, "unlocked again");
+
+        // Quit as the window does: the preview goes, then the camera.
+        drop(viewer);
+        let began = Instant::now();
+        drop(camera);
+        let took = began.elapsed();
+        eprintln!("+{:.2} s: quitting took {:.1} s", at(), took.as_secs_f32());
+        finish(start);
+        assert!(took < Duration::from_secs(5), "quitting took {took:?}");
+    }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture twelve_times`.
+    ///
+    /// Each change of size loads the firmware afresh, and each load is a
+    /// chance for a stage to be slow to appear or to refuse its first
+    /// transfer. Twelve in a row, with video being watched. About 80
+    /// seconds.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn the_output_size_changes_twelve_times_running() {
+        let start = Instant::now();
+        let ready = |camera: &mut C1Camera| camera.status().is_none() && camera.video_device().is_some();
+        let mut camera = open();
+        let mut viewer = Viewer::new();
+        camera.set(UNLOCK, 1).unwrap();
+        wait_watched(&mut camera, &mut viewer, 5, |camera| camera.status().is_some());
+        wait_watched(&mut camera, &mut viewer, 40, ready);
+        let mut slowest = Duration::ZERO;
+        for round in 0..12 {
+            let height = [2160, 720, 1440, 1080][round % 4];
+            let began = Instant::now();
+            camera.set(RESOLUTION, height).unwrap();
+            wait_watched(&mut camera, &mut viewer, 5, |camera| camera.status().is_some());
+            wait_watched(&mut camera, &mut viewer, 40, ready);
+            assert_eq!(value(&mut camera, RESOLUTION).value, height, "round {round}");
+            slowest = slowest.max(began.elapsed());
+        }
+        eprintln!(
+            "+{:.2} s: twelve changes, the slowest {:.1} s",
+            start.elapsed().as_secs_f32(),
+            slowest.as_secs_f32()
+        );
+        drop(viewer);
+        drop(camera);
+        finish(start);
+    }
+
+    /// Makes the next `count` attempts to connect to freshly loaded
+    /// firmware fail, as a device that is not ready yet fails, until dropped.
+    struct Refusing;
+
+    impl Refusing {
+        fn connections(count: u32) -> Self {
+            opal::faults::REFUSED_CONNECTIONS.store(count, std::sync::atomic::Ordering::SeqCst);
+            Self
+        }
+    }
+
+    impl Drop for Refusing {
+        fn drop(&mut self) {
+            opal::faults::REFUSED_CONNECTIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture refuses_at_first`.
+    ///
+    /// Firmware that has only just started can refuse its first transfers.
+    /// Unlocking and changing the output size must ride that out. About 45
+    /// seconds.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn unlocking_and_resizing_survive_firmware_that_refuses_at_first() {
+        let start = Instant::now();
+        let at = || start.elapsed().as_secs_f32();
+        let mut camera = open();
+        {
+            let _refusing = Refusing::connections(3);
+            let began = Instant::now();
+            unlock(&mut camera);
+            eprintln!(
+                "+{:.2} s: unlocked after three refusals, in {:.1} s",
+                at(),
+                began.elapsed().as_secs_f32()
+            );
+        }
+        {
+            let _refusing = Refusing::connections(10);
+            let began = Instant::now();
+            camera.set(RESOLUTION, 720).unwrap();
+            wait(&mut camera, 5, |camera| camera.status().is_some());
+            wait(&mut camera, 40, |camera| {
+                camera.status().is_none() && camera.video_device().is_some()
+            });
+            assert_eq!(value(&mut camera, RESOLUTION).value, 720);
+            eprintln!(
+                "+{:.2} s: resized after ten refusals, in {:.1} s",
+                at(),
+                began.elapsed().as_secs_f32()
+            );
+        }
+        drop(camera);
+        finish(start);
+    }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture failed_unlock`.
+    ///
+    /// Firmware that loads but never lets the app connect. The user must be
+    /// told promptly and in words that name the step; the camera must be
+    /// handed back and end up a working webcam; and unlocking must work the
+    /// next time. About 60 seconds.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn a_failed_unlock_is_reported_handed_back_and_can_be_tried_again() {
+        let start = Instant::now();
+        let at = || start.elapsed().as_secs_f32();
+        let mut camera = open();
+        let refusing = Refusing::connections(u32::MAX);
+        camera.set(UNLOCK, 1).unwrap();
+
+        let began = Instant::now();
+        let mut error = None;
+        while error.is_none() {
+            assert!(
+                began.elapsed() < Duration::from_secs(20),
+                "no error reported; status {:?}",
+                camera.status()
+            );
+            camera.poll();
+            error = camera.take_error();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let error = error.unwrap();
+        eprintln!(
+            "+{:.2} s: told after {:.1} s: {error}",
+            at(),
+            began.elapsed().as_secs_f32()
+        );
+        assert!(
+            error.contains("connecting to the firmware") && error.contains("os error 108"),
+            "{error}"
+        );
+        // The camera is still on its way back when the user hears of it.
+        camera.poll();
+        assert_eq!(camera.status().as_deref(), Some(RETURNING));
+        assert!(!value(&mut camera, UNLOCK).enabled);
+
+        wait(&mut camera, 40, |camera| {
+            camera.status().is_none() && camera.video_device().is_some()
+        });
+        eprintln!("+{:.2} s: a plain webcam again", at());
+        assert_eq!(value(&mut camera, UNLOCK).value, 0);
+        assert!(value(&mut camera, UNLOCK).enabled && !shown(&mut camera, AUTO_FOCUS));
+        assert!(matches!(opal::find(), Some((opal::Stage::Factory, _))));
+
+        drop(refusing);
+        unlock(&mut camera);
+        eprintln!("+{:.2} s: unlocked at the second attempt", at());
+        drop(camera);
+        finish(start);
+    }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture quitting_is_quick`.
+    ///
+    /// Quitting must not wait for the camera to finish what it is doing:
+    /// neither while it is on its way back to its factory mode after being
+    /// locked, nor straight after an unlock that failed. Each time the
+    /// camera must still end up a working webcam. About 70 seconds.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn quitting_is_quick_whatever_the_camera_is_doing() {
+        let start = Instant::now();
+        let at = || start.elapsed().as_secs_f32();
+        let quit = |camera: C1Camera, when: &str, limit: u64| {
+            let began = Instant::now();
+            drop(camera);
+            let took = began.elapsed();
+            eprintln!("+{:.2} s: quitting {when} took {:.2} s", at(), took.as_secs_f32());
+            assert!(took < Duration::from_secs(limit), "quitting {when} took {took:?}");
+        };
+
+        let mut camera = open();
+        unlock(&mut camera);
+        camera.set(UNLOCK, 0).unwrap();
+        wait(&mut camera, 5, |camera| camera.status().is_some());
+        std::thread::sleep(Duration::from_secs(2));
+        quit(camera, "while the camera is on its way back", 1);
+        finish(start);
+
+        let mut camera = open();
+        let refusing = Refusing::connections(u32::MAX);
+        camera.set(UNLOCK, 1).unwrap();
+        let began = Instant::now();
+        while camera.take_error().is_none() {
+            assert!(began.elapsed() < Duration::from_secs(20), "no error reported");
+            camera.poll();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // The firmware is running and has to be handed back first, which
+        // waits a few seconds for video that firmware with no pipeline
+        // never sends. The window is hidden by then.
+        quit(camera, "straight after a failed unlock", 6);
+        drop(refusing);
+        finish(start);
+    }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture stalled_start`.
+    ///
+    /// Now and then the firmware starts without its camera side: no video
+    /// ever comes, and it restarts itself when a stream is next stopped.
+    /// One such start must be put right without the user hearing of it;
+    /// firmware that does it every time must be reported, and the camera
+    /// left a working webcam. About 80 seconds.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn a_stalled_start_is_loaded_again_and_reported_if_it_persists() {
+        use std::sync::atomic::Ordering;
+        let start = Instant::now();
+        let at = || start.elapsed().as_secs_f32();
+        let stalls = &opal::faults::STALLED_STARTS;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                opal::faults::STALLED_STARTS.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _reset = Reset;
+
+        let mut camera = open();
+        let mut viewer = Viewer::new();
+        stalls.store(1, Ordering::SeqCst);
+        let began = Instant::now();
+        camera.set(UNLOCK, 1).unwrap();
+        wait_watched(&mut camera, &mut viewer, 5, |camera| camera.status().is_some());
+        wait_watched(&mut camera, &mut viewer, 40, |camera| {
+            camera.status().is_none() && camera.video_device().is_some()
+        });
+        assert_eq!(
+            (value(&mut camera, UNLOCK).value, stalls.load(Ordering::SeqCst)),
+            (1, 0)
+        );
+        eprintln!(
+            "+{:.2} s: unlocked {:.1} s after one stalled start",
+            at(),
+            began.elapsed().as_secs_f32()
+        );
+        // And it is the real thing: video comes.
+        viewer.take_frames();
+        let until = Instant::now() + Duration::from_secs(2);
+        wait_watched(&mut camera, &mut viewer, 5, |_| Instant::now() >= until);
+        assert!(viewer.take_frames() > 30);
+        drop(viewer);
+        drop(camera);
+        finish(start);
+
+        let mut camera = open();
+        stalls.store(u32::MAX, Ordering::SeqCst);
+        camera.set(UNLOCK, 1).unwrap();
+        let began = Instant::now();
+        let mut error = None;
+        while error.is_none() {
+            assert!(
+                began.elapsed() < Duration::from_secs(40),
+                "no error reported; status {:?}",
+                camera.status()
+            );
+            camera.poll();
+            error = camera.take_error();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let error = error.unwrap();
+        eprintln!(
+            "+{:.2} s: told after {:.1} s: {error}",
+            at(),
+            began.elapsed().as_secs_f32()
+        );
+        assert!(error.contains("did not start its camera"), "{error}");
+        wait(&mut camera, 40, |camera| {
+            camera.status().is_none() && camera.video_device().is_some()
+        });
+        assert_eq!(value(&mut camera, UNLOCK).value, 0);
+        drop(camera);
+        finish(start);
+    }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture restarts_itself`.
+    ///
+    /// The firmware restarting under a running session, as it does when it
+    /// has gone wrong. The app must start it again with the settings it
+    /// had, without a word, twice; a camera that keeps doing it must be
+    /// reported and left a working webcam. About 80 seconds.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn a_camera_that_restarts_itself_is_started_again() {
+        let start = Instant::now();
+        let at = || start.elapsed().as_secs_f32();
+        let ready = |camera: &mut C1Camera| camera.status().is_none() && camera.video_device().is_some();
+        let mut camera = open();
+        unlock(&mut camera);
+        camera.set(AUTO_FOCUS, 0).unwrap();
+        camera.set(LENS_POSITION, 77).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+
+        // A restart the app has no part in, as when the firmware goes
+        // wrong by itself.
+        let restart = || {
+            let (stage, device) = opal::find().expect("no camera");
+            assert_eq!(stage, opal::Stage::Firmware);
+            opal::reboot_to_bootloader(&device).unwrap();
+        };
+        for round in 1..=REVIVALS {
+            restart();
+            let began = Instant::now();
+            wait(&mut camera, 10, |camera| camera.status().is_some());
+            wait(&mut camera, 40, ready);
+            assert_eq!(value(&mut camera, UNLOCK).value, 1);
+            assert_eq!(
+                (
+                    value(&mut camera, LENS_POSITION).value,
+                    value(&mut camera, AUTO_FOCUS).value
+                ),
+                (77, 0)
+            );
+            eprintln!(
+                "+{:.2} s: restart {round}: unlocked again after {:.1} s",
+                at(),
+                began.elapsed().as_secs_f32()
+            );
+        }
+
+        restart();
+        let began = Instant::now();
+        let mut error = None;
+        while error.is_none() {
+            assert!(
+                began.elapsed() < Duration::from_secs(20),
+                "no error reported; status {:?}",
+                camera.status()
+            );
+            camera.poll();
+            error = camera.take_error();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let error = error.unwrap();
+        eprintln!("+{:.2} s: third restart: {error}", at());
+        assert!(error.contains("stopped answering"), "{error}");
+        // Restarts like these can leave the factory app unable to stay up,
+        // which the app then has to put right: allow for that.
+        let deadline = Instant::now() + Duration::from_secs(150);
+        while !ready(&mut camera) {
+            assert!(Instant::now() < deadline, "still {:?}", camera.status());
+            camera.poll();
+            if let Some(more) = camera.take_error() {
+                eprintln!("+{:.2} s: also told: {more}", at());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        eprintln!("+{:.2} s: a plain webcam again", at());
+        assert_eq!(value(&mut camera, UNLOCK).value, 0);
         drop(camera);
         finish(start);
     }

@@ -93,11 +93,23 @@ into a volume when the container is created
 download prompt. Saved settings are kept in a volume too.
 
 Tests that need a camera are marked `#[ignore]`. They restart the camera and
-leave it in its factory mode:
+leave it in its factory mode. Run them one at a time, by name: they share
+the one camera.
 
 ```sh
-cargo test -- --ignored --nocapture
+cargo test -- --ignored --nocapture through_the_window
 ```
+
+Two of them are tools as much as tests:
+
+- `soak` loads the firmware and streams video over and over (set
+  `C1_SOAK_ROUNDS`), to catch failures that only happen once in many runs.
+- `mend_the_camera` repairs a camera whose factory mode keeps restarting,
+  which a firmware restart at the wrong moment can cause.
+
+To see what the app is doing to the camera step by step, run it with
+`C1_CONTROLLER_TRACE=1`. Failures are also printed to the terminal, or the
+journal for the Flatpak.
 
 To look at the UI without a camera, start it with `C1_CONTROL_DEMO=1`. The
 demo camera mimics a stock Opal C1.

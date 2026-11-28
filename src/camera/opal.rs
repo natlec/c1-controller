@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::rpc::{self, Value};
@@ -32,12 +33,34 @@ pub enum Stage {
     BootRom,
 }
 
-/// The connected camera and its stage. With two cameras, or while the kernel
-/// still lists a stage the camera has left, this is whichever comes first.
+/// The connected camera and its stage.
 pub fn find() -> Option<(Stage, Device)> {
-    usbfs::devices(VENDOR)
-        .into_iter()
-        .find_map(|device| Some((stage(&device)?, device)))
+    find_besides(&[])
+}
+
+/// The same, leaving out devices known to have been told to restart.
+fn find_besides(left: &[Device]) -> Option<(Stage, Device)> {
+    pick(stages(), left)
+}
+
+/// Every entry the kernel lists for the camera, with its stage.
+fn stages() -> Vec<(Stage, Device)> {
+    let devices = usbfs::devices(VENDOR).into_iter();
+    devices.filter_map(|device| Some((stage(&device)?, device))).collect()
+}
+
+/// Choose the entry that is really the camera.
+///
+/// There can be more than one. The kernel does not always notice a USB 3
+/// device leaving, so the entry of a camera that was running can stay
+/// listed for a while after it has restarted and come back as something
+/// else. A camera is one device in one stage: beside a bootloader or a boot
+/// ROM, which are never left over, anything else is stale.
+fn pick(mut entries: Vec<(Stage, Device)>, left: &[Device]) -> Option<(Stage, Device)> {
+    entries.retain(|(_, device)| !left.contains(device));
+    let at = |wanted| entries.iter().position(|(stage, _)| *stage == wanted);
+    let chosen = at(Stage::BootRom).or_else(|| at(Stage::Bootloader)).unwrap_or(0);
+    (chosen < entries.len()).then(|| entries.swap_remove(chosen))
 }
 
 fn stage(device: &Device) -> Option<Stage> {
@@ -52,11 +75,33 @@ fn stage(device: &Device) -> Option<Stage> {
     }
 }
 
+/// Devices that have been told to restart, and when. A device goes on
+/// being listed for a moment after it has been told, and is not told twice:
+/// a second request can reach it half way through restarting.
+static TOLD: Mutex<Vec<(Device, Instant)>> = Mutex::new(Vec::new());
+const TOLD_FOR: Duration = Duration::from_secs(30);
+
+/// Note that `device` is being told to restart. False if it already was.
+fn tell(told: &mut Vec<(Device, Instant)>, device: &Device, now: Instant) -> bool {
+    told.retain(|(_, when)| now.duration_since(*when) < TOLD_FOR);
+    let new = !told.iter().any(|(known, _)| known == device);
+    if new {
+        told.push((device.clone(), now));
+    }
+    new
+}
+
 /// Ask the factory app or the firmware to restart into the bootloader. The
 /// camera often leaves the bus before it acknowledges, so an error here does
-/// not mean the request was ignored.
+/// not mean the request was ignored. Asking a device that has just been
+/// asked does nothing.
 pub fn reboot_to_bootloader(device: &Device) -> io::Result<()> {
-    usbfs::open(device)?.control(0x00, 0xf5, 0x0da1, 0)
+    let handle = usbfs::open(device)?;
+    let mut told = TOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !tell(&mut told, device, Instant::now()) {
+        return Ok(());
+    }
+    handle.control(0x00, 0xf5, 0x0da1, 0)
 }
 
 /// The bootloader's "restart into the USB boot ROM" command. The same stream
@@ -113,28 +158,139 @@ pub fn upload(rom: &Device, image: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// How long a stage that has only just appeared is given to settle. In that
+/// time it can refuse transfers, and for a user who is not root the system
+/// has yet to open the new device node to them.
+const GRACE: Duration = Duration::from_secs(5);
+const RETRY_PAUSE: Duration = Duration::from_millis(100);
+
+/// Whether an error is the kind a stage gives while it is appearing or
+/// leaving, and so worth another try.
+fn transient(error: &io::Error) -> bool {
+    use io::ErrorKind::{NotFound, PermissionDenied, TimedOut};
+    let passing = [
+        libc::ESHUTDOWN,
+        libc::ENODEV,
+        libc::EPROTO,
+        libc::EIO,
+        libc::ENXIO,
+        libc::EBUSY,
+    ];
+    matches!(error.kind(), TimedOut | NotFound | PermissionDenied)
+        || error.raw_os_error().is_some_and(|code| passing.contains(&code))
+}
+
+/// Keep trying something that fails in passing ways, for as long as
+/// `patience` lasts and `worth_it` says there is still a point. Any other
+/// failure, and the last one when time runs out, is returned as it is.
+fn retrying<T>(
+    patience: Duration,
+    mut worth_it: impl FnMut() -> bool,
+    mut attempt: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let deadline = Instant::now() + patience;
+    loop {
+        match attempt() {
+            Err(error) if transient(&error) && Instant::now() < deadline && worth_it() => {
+                std::thread::sleep(RETRY_PAUSE)
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Say what is being done to the camera, when `C1_CONTROLLER_TRACE` is set
+/// in the environment. For finding out why a camera will not start.
+fn trace(what: impl FnOnce() -> String) {
+    use std::sync::OnceLock;
+    static START: OnceLock<Option<Instant>> = OnceLock::new();
+    let start = START.get_or_init(|| std::env::var_os("C1_CONTROLLER_TRACE").map(|_| Instant::now()));
+    if let Some(start) = start {
+        eprintln!("c1-controller: [{:8.3}] {}", start.elapsed().as_secs_f32(), what());
+    }
+}
+
+/// An error that says which step it happened in.
+fn during(step: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{step}: {error}"))
+}
+
+/// Failures to order, for tests of how they are handled.
+#[cfg(test)]
+pub mod faults {
+    use std::io;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// How many of the next attempts to connect to freshly loaded firmware
+    /// fail the way a device that is not ready yet fails.
+    pub static REFUSED_CONNECTIONS: AtomicU32 = AtomicU32::new(0);
+
+    /// How many of the next firmware starts are treated as stalled, whatever
+    /// the firmware says.
+    pub static STALLED_STARTS: AtomicU32 = AtomicU32::new(0);
+
+    pub fn stalled_start() -> bool {
+        STALLED_STARTS
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .is_ok()
+    }
+
+    pub fn connection() -> io::Result<()> {
+        let refuse = REFUSED_CONNECTIONS.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1));
+        match refuse {
+            Ok(_) => Err(io::Error::from_raw_os_error(libc::ESHUTDOWN)),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
 /// Take the camera from whatever stage it is in to running the firmware in
 /// `image`, which takes about three seconds. Returns the running device.
+///
+/// Each stage is a new USB device, and one that has only just appeared can
+/// refuse what is asked of it. Refusals are met by going round again, for
+/// as long as the stage is new or the whole thing has time left.
 pub fn load_firmware(image: &[u8]) -> io::Result<Device> {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let pause = || std::thread::sleep(Duration::from_millis(50));
-    // The device that was told to reboot. The one that runs the new
-    // firmware has a different number.
-    let mut left = None;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    // Devices that have been told to restart. Their entries can outlive
+    // them, and the device that runs the new firmware is not among them.
+    let mut left: Vec<Device> = Vec::new();
+    // The device being dealt with, and when it was first seen.
+    let mut current: Option<(Device, Instant)> = None;
     loop {
-        match find() {
-            Some((Stage::Factory | Stage::Firmware, device)) if left.as_ref() != Some(&device) => {
-                reboot_to_bootloader(&device)?;
-                left = Some(device);
-            }
-            // A stage that has only just appeared can refuse its first
-            // transfers; the loop comes round again.
-            Some((Stage::Bootloader, device)) => drop(enter_boot_rom(&device)),
-            Some((Stage::BootRom, device)) => match upload(&device, image) {
-                Ok(()) => break,
-                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Err(error),
-                Err(_) => {}
+        let found = find_besides(&left);
+        if let Some((_, device)) = &found
+            && current.as_ref().is_none_or(|(known, _)| known != device)
+        {
+            current = Some((device.clone(), Instant::now()));
+        }
+        let new = current.as_ref().is_some_and(|(_, since)| since.elapsed() < GRACE);
+        let step = match &found {
+            Some((Stage::Factory | Stage::Firmware, device)) => match reboot_to_bootloader(device) {
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Err(error),
+                // Told, or already on its way out: not to be asked again.
+                told => {
+                    trace(|| format!("asked {device:x?} to restart: {told:?}"));
+                    left.push(device.clone());
+                    Ok(false)
+                }
             },
+            Some((Stage::Bootloader, device)) => enter_boot_rom(device).map(|()| false),
+            Some((Stage::BootRom, device)) => upload(device, image).map(|()| true),
+            None => Ok(false),
+        };
+        if found.is_some() || step.is_err() {
+            trace(|| {
+                format!(
+                    "{:x?}: {step:?}",
+                    found.as_ref().map(|(stage, device)| (stage, device.bus, device.number))
+                )
+            });
+        }
+        match step {
+            Ok(true) => break,
+            // Being refused a device that has been there a while is final.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && !new => return Err(error),
             _ => {}
         }
         if Instant::now() > deadline {
@@ -142,15 +298,40 @@ pub fn load_firmware(image: &[u8]) -> io::Result<Device> {
                 "the camera did not reach its boot ROM; unplug it and plug it back in",
             ));
         }
-        pause();
+        std::thread::sleep(Duration::from_millis(50));
     }
     loop {
-        match find() {
-            Some((Stage::Firmware, device)) if left.as_ref() != Some(&device) => return Ok(device),
+        match find_besides(&left) {
+            Some((Stage::Firmware, device)) => return Ok(device),
             _ if Instant::now() > deadline => return Err(io::Error::other("the camera did not start the firmware")),
-            _ => pause(),
+            _ => std::thread::sleep(Duration::from_millis(50)),
         }
     }
+}
+
+/// What the firmware prints once its camera side is up, a third of a second
+/// after the pipeline starts. Now and then it never gets there: the
+/// pipeline start is acknowledged, but no video ever comes, and the camera
+/// restarts itself the next time a video stream is stopped.
+const CAMERA_STARTED: &str = "Starting Guzzi command handling";
+/// How long the firmware is given to print it.
+const STARTED_WITHIN: Duration = Duration::from_secs(3);
+
+/// The firmware started without its camera side. Loading it again cures it.
+#[derive(Debug)]
+struct Stalled;
+
+impl std::fmt::Display for Stalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the firmware did not start its camera")
+    }
+}
+
+impl std::error::Error for Stalled {}
+
+/// Whether an error from [`Session::start`] means the firmware stalled.
+pub fn stalled(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Stalled>())
 }
 
 /// What the firmware prints when an application starts reading video.
@@ -181,11 +362,21 @@ impl Session {
     /// streams until the session is dropped or [`Session::idle`] stops
     /// being called.
     pub fn start(firmware: &Device, settings: &Settings) -> io::Result<Self> {
-        let pipe = usbfs::open(firmware)?.claim_bulk(0)?;
-        let mut link = Link::connect(pipe, Duration::from_secs(3))?;
-        link.open_watchdog(128)?;
-        let rpc = link.open_stream("__rpc_main", 5 << 20)?;
-        let control = link.open_stream("control", 5 << 20)?;
+        // Firmware that has only just come up can refuse its first transfers,
+        // like any other stage. Keep asking while it is still there.
+        let present = || stages().iter().any(|(_, device)| device == firmware);
+        let connect = || {
+            #[cfg(test)]
+            faults::connection()?;
+            let pipe = usbfs::open(firmware)?.claim_bulk(0)?;
+            let mut link = Link::connect(pipe, Duration::from_secs(3))?;
+            link.open_watchdog(128)?;
+            let rpc = link.open_stream("__rpc_main", 5 << 20)?;
+            let control = link.open_stream("control", 5 << 20)?;
+            Ok((link, rpc, control))
+        };
+        let connected = retrying(GRACE, present, connect);
+        let (link, rpc, control) = connected.map_err(|error| during("connecting to the firmware", error))?;
         let mut session = Self {
             link,
             rpc,
@@ -203,7 +394,48 @@ impl Session {
             return Err(failure("buildPipeline", built.get(6..).unwrap_or_default()));
         }
         session.call("startPipeline", Vec::new())?;
+
+        // The reply does not say whether the camera side came up.
+        let asked = Instant::now();
+        let mut started = false;
+        while !started && asked.elapsed() < STARTED_WITHIN {
+            session.link.idle(Duration::from_millis(50))?;
+            started = session.collect_log(Instant::now());
+        }
+        #[cfg(test)]
+        let started = started && !faults::stalled_start();
+        trace(|| {
+            format!(
+                "camera side started: {started}, {:.2} s after the pipeline",
+                asked.elapsed().as_secs_f32()
+            )
+        });
+        if !started {
+            return Err(io::Error::other(Stalled));
+        }
         Ok(session)
+    }
+
+    /// What the camera has been asked for.
+    pub fn settings(&self) -> Settings {
+        self.settings
+    }
+
+    /// Take in what the firmware has logged. True if it said its camera
+    /// side has started.
+    fn collect_log(&mut self, now: Instant) -> bool {
+        let mut started = false;
+        while let Some(line) = self.link.take_log() {
+            started |= line.contains(CAMERA_STARTED);
+            if line.contains(STREAM_STARTED) {
+                self.resend.video_started(now);
+            }
+            if self.log.len() == MAX_LOG {
+                self.log.pop_front();
+            }
+            self.log.push_back(line);
+        }
+        started
     }
 
     /// Call a firmware function and return its reply, which is msgpack.
@@ -246,15 +478,7 @@ impl Session {
     pub fn idle(&mut self, duration: Duration) -> io::Result<()> {
         self.link.idle(duration)?;
         let now = Instant::now();
-        while let Some(line) = self.link.take_log() {
-            if line.contains(STREAM_STARTED) {
-                self.resend.video_started(now);
-            }
-            if self.log.len() == MAX_LOG {
-                self.log.pop_front();
-            }
-            self.log.push_back(line);
-        }
+        self.collect_log(now);
         while self.resend.due(now) {
             self.send(&control::all(&self.settings))?;
         }
@@ -292,6 +516,8 @@ pub enum NotRestored {
     Restarting,
     /// It did not appear in time.
     Missing,
+    /// Nobody is waiting for it any more.
+    Abandoned,
 }
 
 /// The name the camera's video node goes by in every stage that has one.
@@ -329,7 +555,7 @@ pub fn hand_back(firmware: &Device, mut session: Option<&mut Session>) {
     let _ = reboot_to_bootloader(firmware);
     // Hold the stream until the camera has gone.
     let deadline = Instant::now() + Duration::from_secs(2);
-    while find().is_some_and(|(_, device)| device == *firmware) && Instant::now() < deadline {
+    while stages().iter().any(|(_, device)| device == firmware) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -346,12 +572,19 @@ pub fn leave_firmware() {
 /// back first if it is running the firmware. From the firmware this takes
 /// about 17 seconds, most of them the bootloader waiting for a host.
 pub fn restore_factory() -> Result<Device, NotRestored> {
+    restore_factory_unless(|| false)
+}
+
+/// The same, giving up the wait once `stop` says nobody needs the answer.
+/// A camera that is running the firmware is handed back before that is
+/// looked at, so stopping early never leaves it running.
+pub fn restore_factory_unless(stop: impl Fn() -> bool) -> Result<Device, NotRestored> {
     let deadline = Instant::now() + Duration::from_secs(60);
-    let mut asked = None;
+    let mut asked: Vec<Device> = Vec::new();
     let mut seen: Option<(Device, Instant)> = None;
     let mut appearances = 0;
     loop {
-        match find() {
+        match find_besides(&asked) {
             Some((Stage::Factory, device)) => match &seen {
                 Some((same, since)) if *same == device => {
                     if since.elapsed() >= SETTLED {
@@ -366,11 +599,14 @@ pub fn restore_factory() -> Result<Device, NotRestored> {
                 }
             },
             Some((Stage::BootRom, _)) => return Err(NotRestored::BootRom),
-            Some((Stage::Firmware, device)) if asked.as_ref() != Some(&device) => {
+            Some((Stage::Firmware, device)) => {
                 hand_back(&device, None);
-                asked = Some(device);
+                asked.push(device);
             }
             _ => {}
+        }
+        if stop() {
+            return Err(NotRestored::Abandoned);
         }
         if Instant::now() > deadline {
             return Err(NotRestored::Missing);
@@ -1140,5 +1376,322 @@ mod tests {
             hand_back(&running, None);
         }
         finish(start);
+    }
+
+    fn error(code: i32) -> io::Error {
+        io::Error::from_raw_os_error(code)
+    }
+
+    #[test]
+    fn passing_errors_are_told_from_lasting_ones() {
+        for code in [
+            libc::ESHUTDOWN,
+            libc::ENODEV,
+            libc::EPROTO,
+            libc::EACCES,
+            libc::ENOENT,
+            libc::ETIMEDOUT,
+            libc::EBUSY,
+        ] {
+            assert!(transient(&error(code)), "{code} is worth another try");
+        }
+        for code in [libc::EINVAL, libc::ENOMEM, libc::ECONNREFUSED, libc::ERANGE] {
+            assert!(!transient(&error(code)), "{code} is not");
+        }
+        assert!(!transient(&io::Error::other("the camera refused buildPipeline")));
+        assert!(!transient(&io::ErrorKind::InvalidData.into()));
+    }
+
+    #[test]
+    fn a_refusal_or_three_is_ridden_out() {
+        let mut attempts = 0;
+        let outcome = retrying(
+            Duration::from_secs(5),
+            || true,
+            || {
+                attempts += 1;
+                if attempts <= 3 {
+                    Err(error(libc::ESHUTDOWN))
+                } else {
+                    Ok(attempts)
+                }
+            },
+        );
+        assert_eq!(outcome.unwrap(), 4);
+    }
+
+    #[test]
+    fn a_lasting_failure_is_not_tried_again() {
+        let mut attempts = 0;
+        let outcome: io::Result<()> = retrying(
+            Duration::from_secs(5),
+            || true,
+            || {
+                attempts += 1;
+                Err(error(libc::EINVAL))
+            },
+        );
+        assert_eq!((outcome.unwrap_err().raw_os_error(), attempts), (Some(libc::EINVAL), 1));
+    }
+
+    #[test]
+    fn trying_stops_when_time_is_up_or_the_device_has_gone() {
+        let began = Instant::now();
+        let mut attempts = 0;
+        let outcome: io::Result<()> = retrying(
+            Duration::from_millis(350),
+            || true,
+            || {
+                attempts += 1;
+                Err(error(libc::ESHUTDOWN))
+            },
+        );
+        // The error that comes back is the real one, not a vague timeout.
+        assert_eq!(outcome.unwrap_err().raw_os_error(), Some(libc::ESHUTDOWN));
+        assert!((3..=5).contains(&attempts), "{attempts} attempts");
+        assert!(began.elapsed() < Duration::from_secs(1));
+
+        let mut attempts = 0;
+        let mut present = 2;
+        let gone = || {
+            present -= 1;
+            present > 0
+        };
+        let outcome: io::Result<()> = retrying(Duration::from_secs(5), gone, || {
+            attempts += 1;
+            Err(error(libc::ENODEV))
+        });
+        assert_eq!((outcome.unwrap_err().raw_os_error(), attempts), (Some(libc::ENODEV), 2));
+    }
+
+    #[test]
+    fn the_step_is_named_and_the_cause_kept() {
+        let named = during("connecting to the firmware", error(libc::ESHUTDOWN));
+        let text = named.to_string();
+        assert!(
+            text.starts_with("connecting to the firmware: ") && text.contains("os error 108"),
+            "{text}"
+        );
+    }
+
+    fn entry(stage: Stage, bus: u32, number: u32) -> (Stage, Device) {
+        let product = match stage {
+            Stage::Factory => 0xf63d,
+            Stage::Firmware => 0xf63b,
+            Stage::Bootloader => 0xf63c,
+            Stage::BootRom => 0x2485,
+        };
+        let device = Device {
+            bus,
+            number,
+            ..device(product, 0x0320)
+        };
+        (stage, device)
+    }
+
+    /// The kernel can go on listing a camera that has restarted. The entry
+    /// that is really the camera has to be found among them.
+    #[test]
+    fn a_stale_entry_is_not_mistaken_for_the_camera() {
+        let factory = entry(Stage::Factory, 8, 5);
+        let bootloader = entry(Stage::Bootloader, 7, 9);
+        let rom = entry(Stage::BootRom, 7, 10);
+        let firmware = entry(Stage::Firmware, 8, 6);
+        let old_firmware = entry(Stage::Firmware, 8, 4);
+
+        assert_eq!(pick(vec![], &[]), None);
+        assert_eq!(pick(vec![factory.clone()], &[]), Some(factory.clone()));
+        // A camera in its bootloader or boot ROM is not also running.
+        for order in [
+            vec![factory.clone(), bootloader.clone()],
+            vec![bootloader.clone(), factory.clone()],
+        ] {
+            assert_eq!(pick(order, &[]), Some(bootloader.clone()));
+        }
+        assert_eq!(
+            pick(vec![old_firmware.clone(), bootloader.clone(), rom.clone()], &[]),
+            Some(rom.clone())
+        );
+        // New firmware beside the entry of the device it replaced.
+        for order in [
+            vec![old_firmware.clone(), firmware.clone()],
+            vec![firmware.clone(), old_firmware.clone()],
+        ] {
+            assert_eq!(
+                pick(order, std::slice::from_ref(&old_firmware.1)),
+                Some(firmware.clone())
+            );
+        }
+        // Back in the factory app, beside the firmware it was handed back from.
+        assert_eq!(
+            pick(
+                vec![firmware.clone(), factory.clone()],
+                std::slice::from_ref(&firmware.1)
+            ),
+            Some(factory.clone())
+        );
+        // Nothing but entries already dealt with.
+        assert_eq!(pick(vec![factory.clone()], std::slice::from_ref(&factory.1)), None);
+    }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture soak`.
+    ///
+    /// Loads the firmware and streams video for a few seconds, over and
+    /// over, to catch a camera that drops off the bus part way through.
+    /// `C1_SOAK_ROUNDS` sets how many times (20 by default, about 11
+    /// seconds each). A start the start-up check rejects is counted and
+    /// loaded again. Every loss after that is reported with what the
+    /// firmware last said, and fails the test.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1 many times"]
+    fn soak_streaming_never_loses_the_camera() {
+        let start = Instant::now();
+        let at = || start.elapsed().as_secs_f32();
+        let rounds: usize = std::env::var("C1_SOAK_ROUNDS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(20);
+        let path = crate::firmware::path().expect("no home directory");
+        let mut firmware = crate::firmware::load(&path).expect("firmware file missing or not the pinned build");
+        depthai::patch_frame_sizes(&mut firmware, (1920, 1080));
+        let image = depthai::boot_image(&firmware);
+        restore_factory().expect("the camera is not settled in its factory mode");
+        let _restore = Restore;
+
+        let mut losses = Vec::new();
+        let mut stalls = Vec::new();
+        for round in 1..=rounds {
+            let running = load_firmware(&image).expect("the firmware did not load");
+            let session = match Session::start(&running, &Settings::default()) {
+                // The start-up check caught firmware that would have given
+                // no video. The app loads it again; so does this.
+                Err(error) if stalled(&error) => {
+                    eprintln!("+{:.2} s: round {round}: a stalled start, caught", at());
+                    stalls.push(round);
+                    let _ = reboot_to_bootloader(&running);
+                    continue;
+                }
+                started => started.expect("the pipeline did not start"),
+            };
+            let worker = Worker::start(session);
+            let mut video = Video::open();
+            let streaming = Instant::now();
+            let (mut frames, mut log, mut lost) = (0, String::new(), None);
+            while streaming.elapsed() < Duration::from_secs(6) && lost.is_none() {
+                log += &worker.log.try_iter().collect::<Vec<_>>().join("\n");
+                let fd = video.file.as_raw_fd();
+                match v4l2::wait_readable(fd, 100) {
+                    Ok(true) => frames += usize::from(video.count_frame() == Some(true)),
+                    Ok(false) => {}
+                    Err(error) => lost = Some(format!("video: {error}")),
+                }
+                if worker.thread.is_finished() {
+                    lost = Some("the session ended".into());
+                }
+            }
+            let mut when = "while video was streaming";
+            if lost.is_none() {
+                // Stop the video, and see whether the camera outlives that.
+                drop(video);
+                let stopped = Instant::now();
+                while stopped.elapsed() < Duration::from_millis(1500) && lost.is_none() {
+                    log += &worker.log.try_iter().collect::<Vec<_>>().join("\n");
+                    if worker.thread.is_finished() {
+                        when = "after video was stopped";
+                        lost = Some(format!(
+                            "the session ended {:.2} s after the stop",
+                            stopped.elapsed().as_secs_f32()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            match lost {
+                None => {
+                    worker.stop();
+                    hand_back(&running, None);
+                }
+                Some(how) => {
+                    let after = streaming.elapsed().as_secs_f32();
+                    std::thread::sleep(Duration::from_millis(300));
+                    log += &worker.log.try_iter().collect::<Vec<_>>().join("\n");
+                    let session = worker.thread.join().unwrap();
+                    let log = log
+                        .replace("\x1b[0m", "")
+                        .replace("\x1b[91m", "")
+                        .replace("\x1b[32m", "")
+                        .replace("\x1b[34m", "");
+                    let tail: String = log
+                        .chars()
+                        .rev()
+                        .take(600)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    eprintln!(
+                        "+{:.2} s: round {round}: LOST {when}, {after:.1} s after it started, {frames} frames ({how}; session {session:?}); now {:?}; the firmware last said:\n{tail}\n",
+                        at(),
+                        find().map(|(stage, _)| stage)
+                    );
+                    losses.push(round);
+                    restore_factory()
+                        .or_else(|_| repair(&image))
+                        .expect("unplug the camera");
+                }
+            }
+        }
+        eprintln!(
+            "+{:.2} s: {rounds} rounds, stalled starts caught in {stalls:?}, lost in {losses:?}",
+            at()
+        );
+        finish(start);
+        assert!(losses.is_empty(), "the camera dropped off the bus in rounds {losses:?}");
+    }
+
+    #[test]
+    fn a_stalled_start_is_told_from_other_failures() {
+        assert!(stalled(&io::Error::other(Stalled)));
+        assert!(!stalled(&io::Error::other("the camera refused buildPipeline")));
+        assert!(!stalled(&error(libc::ESHUTDOWN)));
+        assert!(!stalled(&during(
+            "connecting to the firmware",
+            io::Error::other(Stalled)
+        )));
+        assert_eq!(
+            io::Error::other(Stalled).to_string(),
+            "the firmware did not start its camera"
+        );
+    }
+
+    #[test]
+    fn a_device_is_told_to_restart_only_once() {
+        let start = Instant::now();
+        let later = |seconds| start + Duration::from_secs(seconds);
+        let (first, second) = (entry(Stage::Firmware, 8, 6).1, entry(Stage::Firmware, 8, 7).1);
+        let mut told = Vec::new();
+        assert!(tell(&mut told, &first, start));
+        assert!(!tell(&mut told, &first, later(1)), "the same device a second later");
+        assert!(tell(&mut told, &second, later(1)), "another device");
+        // Device numbers come round again eventually, and old entries go.
+        assert!(tell(&mut told, &first, later(31)));
+        assert_eq!(told.len(), 1);
+    }
+
+    /// Not a check but a tool, for a camera whose factory app keeps
+    /// restarting: `cargo test -- --ignored --nocapture mend_the_camera`.
+    /// Loads the firmware and hands it back properly, whatever state the
+    /// camera is in. About 40 seconds.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn mend_the_camera() {
+        let path = crate::firmware::path().expect("no home directory");
+        let mut firmware = crate::firmware::load(&path).expect("firmware file missing or not the pinned build");
+        depthai::patch_frame_sizes(&mut firmware, (1920, 1080));
+        let before = find().map(|(stage, _)| stage);
+        let mended = repair(&depthai::boot_image(&firmware));
+        eprintln!("was {before:?}; now {mended:x?}");
+        mended.expect("the camera was not mended; unplug it and plug it back in");
     }
 }

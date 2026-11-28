@@ -78,6 +78,15 @@ impl Stream {
         })
     }
 
+    /// Take a frame off the stream and hand its buffer straight back, as a
+    /// viewer keeping up with the camera does. False if none was ready.
+    #[cfg(test)]
+    pub fn skip_frame(&self) -> bool {
+        let mut buffer = v4l2::Buffer::mmap_capture(0);
+        let fd = self.file.as_raw_fd();
+        v4l2::ioctl(fd, &v4l2::DQBUF, &mut buffer).is_ok() && v4l2::ioctl(fd, &v4l2::QBUF, &mut buffer).is_ok()
+    }
+
     /// Whether the camera has delivered a frame yet.
     pub fn has_frame(&self) -> bool {
         v4l2::wait_readable(self.file.as_raw_fd(), 0).unwrap_or(false)

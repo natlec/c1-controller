@@ -95,6 +95,9 @@ pub fn build(app: &adw::Application) {
                 // way first.
                 ui.quitting.set(true);
                 ui.window.set_visible(false);
+                // Hiding only takes effect once the display hears of it,
+                // and the lines below can keep this thread busy.
+                WidgetExt::display(&ui.window).flush();
                 ui.tray.take();
                 ui.preview.take();
                 ui.camera.take();
