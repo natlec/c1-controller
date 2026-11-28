@@ -12,19 +12,24 @@ camera brings the factory behaviour back.
 
 ## Features
 
-The app shows whatever controls the camera reports, and for an Opal C1 adds
-an **Unlock Focus and White Balance** switch.
+The app shows the controls a camera reports and can actually change;
+read-only ones and ones the camera will not answer for are left out. For an
+Opal C1 it also unlocks focus and white balance as soon as it opens the
+camera. The **Unlock Focus and White Balance** switch turns that off and on.
 
 | Area | Factory mode | Unlocked |
 |---|---|---|
-| Brightness, contrast, saturation, hue, sharpness | Adjustable | Listed by the camera; not yet checked |
-| Autofocus on/off, manual focus | Locked | Adjustable |
-| White balance, automatic or manual | Locked | Adjustable |
+| Brightness, contrast, saturation, hue, sharpness, anti-flicker, backlight compensation | Listed | Adjustable |
+| Exposure mode; exposure time and gain in manual mode | Not offered | Adjustable |
+| Autofocus on/off, manual focus | Not offered | Adjustable |
+| White balance, automatic or manual | Not offered | Adjustable |
 | Preview | 720p to 4K; frames above 1080p are shown at half size | 1080p |
 
 Unlocking takes about three seconds, during which the camera restarts and
-other apps lose its picture. Locking again takes about seventeen. Focus and
-white balance choices are saved in `~/.config/c1-controller/settings`.
+other apps lose its picture. Locking again takes about seventeen. Closing the
+app, or stopping it with Ctrl+C, hands the camera back to its factory mode.
+Focus and white balance choices are saved in
+`~/.config/c1-controller/settings`.
 
 The first time it is unlocked, the app asks before downloading the firmware
 from Luxonis, its maker (8 MB from `artifacts.luxonis.com`). The archive and

@@ -14,6 +14,7 @@ futures-util = { version = "0.3", default-features = false }
 sha2 = "0.11.2"
 soup = { version = "0.9.0", package = "soup3" }
 lzma-rs = "0.3.0"
+glib-unix = "0.22.8"
 
 [profile.release]
 opt-level = 2

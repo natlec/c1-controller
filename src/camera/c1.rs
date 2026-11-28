@@ -116,6 +116,14 @@ impl C1Camera {
         Ok(camera)
     }
 
+    /// Begin unlocking without waiting to be asked, as when the app starts.
+    /// If the firmware has to be downloaded first, the question is still
+    /// put to the user (see [`Camera::take_prompt`]).
+    pub fn unlock_at_once(&mut self) {
+        // A camera that cannot be unlocked just now stays a plain webcam.
+        let _ = self.set(UNLOCK, 1);
+    }
+
     fn send(&self, command: Command) -> io::Result<()> {
         let gone = || io::Error::from_raw_os_error(libc::ENODEV);
         self.commands
@@ -147,14 +155,23 @@ impl C1Camera {
 impl Camera for C1Camera {
     fn controls(&mut self) -> io::Result<Vec<Control>> {
         self.poll();
-        // The kernel also lists focus and white balance, which the factory
-        // firmware refuses to change. Ours take their place.
+        // The kernel also lists focus and white balance, which neither
+        // firmware lets it change. Ours take their place.
         let ours = |control: &Control| matches!(control.group, Group::Focus | Group::WhiteBalance);
         let mut controls: Vec<Control> = match self.uvc.as_mut().map(Camera::controls) {
             Some(Ok(controls)) => controls.into_iter().filter(|control| !ours(control)).collect(),
             // The webcam side goes away while the camera changes stage.
             Some(Err(_)) | None => Vec::new(),
         };
+        // The camera refuses a gain while it is choosing the exposure
+        // itself, without saying so beforehand.
+        let automatic = |c: &Control| c.id == uvc::EXPOSURE_MODE && c.value == uvc::EXPOSURE_AUTOMATIC;
+        if controls.iter().any(automatic) {
+            controls
+                .iter_mut()
+                .filter(|c| c.id == uvc::GAIN)
+                .for_each(|c| c.enabled = false);
+        }
 
         let unlocked = self.seen == State::Unlocked;
         let s = &self.settings;
@@ -221,6 +238,10 @@ impl Camera for C1Camera {
                 unlocked && !s.auto_white_balance,
             ),
         ]);
+        // Focus and white balance only exist once the camera is unlocked.
+        if !unlocked {
+            controls.retain(|control| !ours(control));
+        }
         Ok(controls)
     }
 
@@ -463,6 +484,10 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    fn shown(camera: &mut C1Camera, id: u32) -> bool {
+        camera.controls().unwrap().iter().any(|control| control.id == id)
+    }
+
     fn value(camera: &mut C1Camera, id: u32) -> Control {
         let controls = camera.controls().unwrap();
         controls.into_iter().find(|control| control.id == id).unwrap()
@@ -536,7 +561,7 @@ mod tests {
         };
         let listed = names(&mut camera);
         eprintln!("+{:.2} s: factory, video {:?}: {listed:?}", at(), camera.video_device());
-        assert!(!value(&mut camera, AUTO_FOCUS).enabled);
+        assert!(!shown(&mut camera, AUTO_FOCUS) && !shown(&mut camera, WHITE_BALANCE));
 
         unlock(&mut camera);
         let listed = names(&mut camera);
@@ -577,7 +602,7 @@ mod tests {
         });
         eprintln!("+{:.2} s: locked again", at());
         assert_eq!(value(&mut camera, UNLOCK).value, 0);
-        assert!(value(&mut camera, UNLOCK).enabled && !value(&mut camera, AUTO_FOCUS).enabled);
+        assert!(value(&mut camera, UNLOCK).enabled && !shown(&mut camera, AUTO_FOCUS));
 
         unlock(&mut camera);
         eprintln!("+{:.2} s: unlocked again", at());
@@ -658,6 +683,66 @@ mod tests {
             assert_eq!(value(&mut camera, UNLOCK).value, 0);
             eprintln!("+{:.2} s: round {round} locked again", at());
         }
+        drop(camera);
+        finish(start);
+    }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture opens_unlocking`.
+    ///
+    /// Opens the camera the way the app does at startup, which unlocks it
+    /// without being asked, and checks that only usable controls are
+    /// listed. About 25 seconds.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn opens_unlocking_and_lists_only_what_works() {
+        let start = Instant::now();
+        let mut camera = open();
+        camera.unlock_at_once();
+        assert!(
+            camera.take_prompt().is_none(),
+            "this test needs the firmware file in place"
+        );
+        wait(&mut camera, 60, |camera| {
+            camera.status().is_none() && camera.video_device().is_some()
+        });
+        assert_eq!(value(&mut camera, UNLOCK).value, 1);
+
+        let controls = camera.controls().unwrap();
+        let names: Vec<_> = controls.iter().map(|c| (c.name.as_str(), c.enabled)).collect();
+        eprintln!("+{:.2} s: unlocked: {names:?}", start.elapsed().as_secs_f32());
+        // One of each, with no leftovers from the kernel's own list.
+        for name in [
+            "Autofocus",
+            "Focus Distance",
+            "Automatic White Balance",
+            "Colour Temperature",
+        ] {
+            assert_eq!(controls.iter().filter(|c| c.name == name).count(), 1, "{name}");
+        }
+        assert!(!controls.iter().any(|c| c.name == "Lower Frame Rate in Low Light"));
+
+        // Gain and exposure time follow the exposure mode.
+        let enabled = |camera: &mut C1Camera, name: &str| {
+            camera
+                .controls()
+                .unwrap()
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap()
+                .enabled
+        };
+        assert!(!enabled(&mut camera, "Gain") && !enabled(&mut camera, "Exposure Time"));
+        assert!(
+            camera.set(uvc::GAIN, 800).is_err(),
+            "the camera now takes a gain in automatic mode"
+        );
+        camera.set(uvc::EXPOSURE_MODE, 1).unwrap();
+        assert!(enabled(&mut camera, "Gain") && enabled(&mut camera, "Exposure Time"));
+        camera.set(uvc::GAIN, 800).unwrap();
+        camera.set(uvc::EXPOSURE_MODE, uvc::EXPOSURE_AUTOMATIC).unwrap();
+        assert!(!enabled(&mut camera, "Gain"));
+
         drop(camera);
         finish(start);
     }

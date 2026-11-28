@@ -86,6 +86,18 @@ pub fn build(app: &adw::Application) {
     });
 }
 
+/// Stop a slider reacting to the scroll wheel, so that scrolling the page
+/// with the pointer over one moves the page and not the slider. Returns how
+/// many of the slider's own scroll handlers were switched off.
+fn ignore_scrolling(scale: &gtk::Scale) -> usize {
+    let controllers = scale.observe_controllers();
+    let scrolls = (0..controllers.n_items())
+        .filter_map(|index| controllers.item(index).and_downcast::<gtk::EventControllerScroll>());
+    scrolls
+        .map(|scroll| scroll.set_propagation_phase(gtk::PropagationPhase::None))
+        .count()
+}
+
 impl Ui {
     fn new(app: &adw::Application) -> Rc<Self> {
         let camera_list = gtk::DropDown::from_strings(&[]);
@@ -383,6 +395,7 @@ impl Ui {
         self.rebuild_controls();
         self.restart_preview();
         self.pages.set_visible_child_name("camera");
+        self.ask();
     }
 
     /// Fill the resolution list from the camera's video device.
@@ -485,6 +498,7 @@ impl Ui {
                     .draw_value(false)
                     .build();
                 scale.update_property(&[gtk::accessible::Property::Label(&control.name)]);
+                ignore_scrolling(&scale);
 
                 let title = gtk::Label::builder()
                     .label(&control.name)
@@ -696,5 +710,20 @@ impl Ui {
             .license_type(gtk::License::MitX11)
             .build()
             .present(Some(&self.window));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs a display: `cargo test -- --ignored scale_has_a_scroll_handler`.
+    /// If GTK ever stops giving sliders a scroll handler of their own, this
+    /// says so, and `ignore_scrolling` needs another look.
+    #[gtk::test]
+    #[ignore = "needs a display"]
+    fn scale_has_a_scroll_handler_to_switch_off() {
+        let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 10.0, 1.0);
+        assert_eq!(ignore_scrolling(&scale), 1);
     }
 }

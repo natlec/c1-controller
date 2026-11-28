@@ -91,6 +91,11 @@ impl Drop for Stream {
     }
 }
 
+/// `V4L2_CID_EXPOSURE_AUTO` and its "automatic" choice, and `V4L2_CID_GAIN`.
+pub const EXPOSURE_MODE: u32 = 0x009a_0901;
+pub const EXPOSURE_AUTOMATIC: i64 = 0;
+pub const GAIN: u32 = 0x0098_0913;
+
 pub struct UvcCamera {
     file: File,
     path: PathBuf,
@@ -149,16 +154,21 @@ impl Camera for UvcCamera {
                 _ => continue,
             };
 
-            let locked = v4l2::CTRL_FLAG_READ_ONLY | v4l2::CTRL_FLAG_INACTIVE | v4l2::CTRL_FLAG_GRABBED;
-            let mut enabled = q.flags & locked == 0;
+            // A control that can never be changed is no use to show.
+            if q.flags & v4l2::CTRL_FLAG_READ_ONLY != 0 {
+                continue;
+            }
+            // These come and go with other controls: exposure time is
+            // inactive while exposure is automatic, for one.
+            let enabled = q.flags & (v4l2::CTRL_FLAG_INACTIVE | v4l2::CTRL_FLAG_GRABBED) == 0;
             let mut value = q.default_value as i64;
             if kind != Kind::Action && q.flags & v4l2::CTRL_FLAG_WRITE_ONLY == 0 {
                 let mut c = v4l2::Control { id: q.id, value: 0 };
                 match v4l2::ioctl(fd, &v4l2::G_CTRL, &mut c) {
                     Ok(()) => value = c.value as i64,
                     // Some firmware advertises a control and then refuses to
-                    // answer for it. Show it, but greyed out.
-                    Err(_) => enabled = false,
+                    // answer for it. That one is not supported either.
+                    Err(_) => continue,
                 }
             }
 

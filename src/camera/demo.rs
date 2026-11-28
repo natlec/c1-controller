@@ -1,6 +1,6 @@
 //! A pretend camera for working on the UI without hardware.
-//! Run with `C1_CONTROL_DEMO=1`. It mirrors what an Opal C1 on stock
-//! firmware reports, including autofocus and white balance being locked.
+//! Run with `C1_CONTROL_DEMO=1`. It offers the kinds of control an unlocked
+//! Opal C1 does, including ones that depend on another.
 
 use std::io;
 use std::path::Path;
@@ -15,6 +15,8 @@ pub struct DemoCamera {
 
 const EXPOSURE_MODE: u32 = 3;
 const EXPOSURE_TIME: u32 = 4;
+const AUTO_FOCUS: u32 = 1;
+const FOCUS_DISTANCE: u32 = 2;
 
 impl DemoCamera {
     pub fn new() -> Self {
@@ -34,11 +36,11 @@ impl DemoCamera {
             kind: Kind::Toggle,
             value: 1,
             default: 1,
-            enabled: false,
+            enabled: true,
         };
         let mut controls = vec![
-            toggle(1, "Autofocus", Group::Focus),
-            range(2, "Focus Distance", Group::Focus, 0, 255, 120),
+            toggle(AUTO_FOCUS, "Autofocus", Group::Focus),
+            range(FOCUS_DISTANCE, "Focus Distance", Group::Focus, 0, 255, 120),
             Control {
                 id: EXPOSURE_MODE,
                 name: "Exposure Mode".into(),
@@ -74,10 +76,15 @@ impl Camera for DemoCamera {
             .find(|c| c.id == id && c.enabled)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EACCES))?;
         control.value = value;
-        if id == EXPOSURE_MODE {
-            let manual = value == 1;
-            for c in self.controls.iter_mut().filter(|c| c.id == EXPOSURE_TIME) {
-                c.enabled = manual;
+        // Each manual value is only adjustable with its automatic mode off.
+        let follower = match id {
+            EXPOSURE_MODE => Some((EXPOSURE_TIME, value == 1)),
+            AUTO_FOCUS => Some((FOCUS_DISTANCE, value == 0)),
+            _ => None,
+        };
+        if let Some((follower, enabled)) = follower {
+            for c in self.controls.iter_mut().filter(|c| c.id == follower) {
+                c.enabled = enabled;
             }
         }
         Ok(())

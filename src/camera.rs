@@ -172,7 +172,11 @@ pub fn discover() -> Vec<CameraInfo> {
 
 pub fn open(info: &CameraInfo) -> io::Result<Box<dyn Camera>> {
     Ok(match &info.source {
-        Source::Opal => Box::new(c1::C1Camera::open()?),
+        Source::Opal => {
+            let mut camera = c1::C1Camera::open()?;
+            camera.unlock_at_once();
+            Box::new(camera)
+        }
         Source::Uvc(path) => Box::new(uvc::UvcCamera::open(path)?),
         Source::Demo => Box::new(demo::DemoCamera::new()),
     })
