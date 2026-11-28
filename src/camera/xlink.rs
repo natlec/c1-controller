@@ -3,7 +3,8 @@
 //! Every message is an 84-byte header, and a write carries a payload after
 //! it. Both ends send requests and must answer the other's. This host runs
 //! on one thread: while it waits for the answer to its own request it
-//! answers whatever the device sends in between.
+//! answers whatever the device sends in between, and the rest of the time
+//! it should be listening in [`Link::idle`].
 //!
 //! The header layout, request IDs and replies follow c1-tune by Ryan Kirkman
 //! (MIT licence). Everything read from the device is treated as untrusted.
@@ -34,6 +35,7 @@ const LAST_EVENT: i32 = RESET + RESPONSE;
 
 const ACKNOWLEDGED: u32 = 1;
 const KEEPALIVE: [u8; 4] = [0; 4];
+const FEED_INTERVAL: Duration = Duration::from_millis(500);
 /// Lines of the device's log kept before the oldest is dropped.
 const MAX_LOG: usize = 64;
 const FIRST_ID: i32 = 0x0b;
@@ -100,6 +102,8 @@ pub struct Link {
     log: VecDeque<String>,
     /// The stream the device's watchdog is fed on, once opened.
     watchdog: Option<u32>,
+    /// When the watchdog was last fed.
+    fed: Instant,
     started: Instant,
 }
 
@@ -113,6 +117,7 @@ impl Link {
             received: VecDeque::new(),
             log: VecDeque::new(),
             watchdog: None,
+            fed: Instant::now(),
             started: Instant::now(),
         };
         link.exchange(Header::new(PING), &[], timeout)?;
@@ -126,12 +131,15 @@ impl Link {
         request.name = name.to_string();
         request.stream = self.stream_number(name);
         request.size = size.next_multiple_of(64);
+        // Reserve the number before asking. The device may create streams of
+        // its own while this request is in flight, and must not be handed
+        // the same one.
+        self.name_stream(name, request.stream);
         let response = self.exchange(request, &[], Duration::from_secs(3))?;
         if response.flags & ACKNOWLEDGED == 0 {
             return Err(refused());
         }
-        self.streams.retain(|(known, _)| known != name);
-        self.streams.push((name.to_string(), response.stream));
+        self.name_stream(name, response.stream);
         Ok(response.stream)
     }
 
@@ -147,44 +155,70 @@ impl Link {
         Ok(())
     }
 
-    /// Open the stream the device's watchdog listens on. From then on
-    /// [`Link::keep_alive`] must be called about twice a second, or the
-    /// device restarts itself.
+    /// Open the stream the device's watchdog listens on. From then on the
+    /// link must be kept busy with [`Link::idle`] or [`Link::read`], which
+    /// feed it, or the device restarts itself.
     pub fn open_watchdog(&mut self, size: u32) -> io::Result<()> {
-        self.watchdog = Some(self.open_stream("__watchdog", size)?);
-        self.keep_alive()
+        let stream = self.open_stream("__watchdog", size)?;
+        self.watchdog = Some(stream);
+        self.fed = Instant::now();
+        self.write(stream, &KEEPALIVE, Duration::from_secs(1))
     }
 
-    /// Feed the watchdog, and deal with anything the device has sent since
-    /// the last call.
-    pub fn keep_alive(&mut self) -> io::Result<()> {
-        match self.watchdog {
-            Some(stream) => self.write(stream, &KEEPALIVE, Duration::from_secs(1)),
-            None => self.exchange(Header::new(PING), &[], Duration::from_secs(1)).map(drop),
+    /// Spend `duration` answering whatever the device sends, and feeding
+    /// its watchdog. The device is kept waiting until it gets its answers,
+    /// so a link should spend its spare time here.
+    pub fn idle(&mut self, duration: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + duration;
+        while Instant::now() < deadline {
+            self.pump(deadline)?;
         }
+        Ok(())
     }
 
-    /// Wait for the device to write a packet on `stream`. The watchdog is
-    /// kept fed meanwhile.
+    /// Wait for the device to write a packet on `stream`.
     pub fn read(&mut self, stream: u32, timeout: Duration) -> io::Result<Vec<u8>> {
         let deadline = Instant::now() + timeout;
         loop {
-            // The device's packets are collected while one of our own
-            // requests is answered, so asking is how we listen.
-            self.keep_alive()?;
             if let Some(index) = self.received.iter().position(|(from, _)| *from == stream) {
                 return Ok(self.received.remove(index).map(|(_, data)| data).unwrap_or_default());
             }
             if Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            std::thread::sleep(Duration::from_millis(50));
+            self.pump(deadline)?;
+        }
+    }
+
+    /// Feed the watchdog if it is due; otherwise handle one message from
+    /// the device, waiting for it until `deadline` or the next feed.
+    fn pump(&mut self, deadline: Instant) -> io::Result<()> {
+        let mut until = deadline;
+        if let Some(stream) = self.watchdog {
+            let due = self.fed + FEED_INTERVAL;
+            if Instant::now() >= due {
+                self.fed = Instant::now();
+                return self.write(stream, &KEEPALIVE, Duration::from_secs(1));
+            }
+            until = until.min(due);
+        }
+        match self.read_header(until) {
+            Ok(header) if header.kind < RESPONSE => self.answer(header),
+            // A response nobody is waiting for any more.
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(()),
+            Err(error) => Err(error),
         }
     }
 
     /// The oldest line of the device's log not yet taken.
     pub fn take_log(&mut self) -> Option<String> {
         self.log.pop_front()
+    }
+
+    /// Stream names and numbers, for diagnosis.
+    pub fn streams(&self) -> &[(String, u32)] {
+        &self.streams
     }
 
     pub fn stream_name(&self, stream: u32) -> Option<&str> {
@@ -286,8 +320,7 @@ impl Link {
             CREATE_STREAM => {
                 reply.stream = self.stream_number(&request.name);
                 reply.size = request.size;
-                self.streams.retain(|(known, _)| *known != request.name);
-                self.streams.push((request.name.clone(), reply.stream));
+                self.name_stream(&request.name, reply.stream);
                 reply.name = request.name;
                 self.send(&reply, &[], Duration::ZERO)
             }
@@ -308,6 +341,11 @@ impl Link {
             filled += self.pipe.read(&mut data[filled..], Duration::from_secs(3))?;
         }
         Ok(data)
+    }
+
+    fn name_stream(&mut self, name: &str, number: u32) {
+        self.streams.retain(|(known, _)| known != name);
+        self.streams.push((name.to_string(), number));
     }
 
     /// The number a stream already has, or the lowest one not in use.

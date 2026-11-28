@@ -79,8 +79,7 @@ pub fn enter_boot_rom(bootloader: &Device) -> io::Result<()> {
     let mut result = link.write(commands, &USB_ROM_BOOT, Duration::from_secs(2));
     let deadline = Instant::now() + Duration::from_secs(3);
     while result.is_ok() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-        result = link.keep_alive();
+        result = link.idle(Duration::from_millis(100));
     }
     match result {
         // The link dying under us is the camera leaving.
@@ -122,7 +121,7 @@ pub struct Session {
 impl Session {
     /// Connect to freshly loaded firmware and start the webcam pipeline.
     /// Takes about half a second. The camera streams until the session is
-    /// dropped or [`Session::keep_alive`] stops being called.
+    /// dropped or [`Session::idle`] stops being called.
     pub fn start(firmware: &Device, camera: &pipeline::Camera) -> io::Result<Self> {
         let pipe = usbfs::open(firmware)?.claim_bulk(0)?;
         let mut link = Link::connect(pipe, Duration::from_secs(3))?;
@@ -131,7 +130,7 @@ impl Session {
         let control = link.open_stream("control", 5 << 20)?;
         let mut session = Self { link, rpc, control };
 
-        session.send(pipeline::schema_request(camera), "setPipelineSchema")?;
+        session.request(pipeline::schema_request(camera), "setPipelineSchema")?;
         // The reply is `[1, 2, 1, [built, message]]`.
         let built = session.call("buildPipeline", Vec::new())?;
         if built.get(4..6) != Some(&[0x92, 0xc3]) {
@@ -143,10 +142,10 @@ impl Session {
 
     /// Call a firmware function and return its reply, which is msgpack.
     pub fn call(&mut self, name: &str, arguments: Vec<Value>) -> io::Result<Vec<u8>> {
-        self.send(rpc::request(name, arguments), name)
+        self.request(rpc::request(name, arguments), name)
     }
 
-    fn send(&mut self, request: Vec<u8>, name: &str) -> io::Result<Vec<u8>> {
+    fn request(&mut self, request: Vec<u8>, name: &str) -> io::Result<Vec<u8>> {
         self.link.write(self.rpc, &request, Duration::from_secs(3))?;
         let reply = self.link.read(self.rpc, Duration::from_secs(15))?;
         if !rpc::succeeded(&reply) {
@@ -155,9 +154,23 @@ impl Session {
         Ok(reply)
     }
 
-    /// Feed the camera's watchdog. Call this about twice a second.
-    pub fn keep_alive(&mut self) -> io::Result<()> {
-        self.link.keep_alive()
+    /// Send a message built by [`control`](super::control). The camera
+    /// acknowledges it either way, but only acts on it while an application
+    /// is reading video.
+    pub fn control(&mut self, message: &[u8]) -> io::Result<()> {
+        self.link.write(self.control, message, Duration::from_secs(2))
+    }
+
+    /// Spend `duration` attending to the camera: feeding its watchdog and
+    /// answering its requests. A session should spend all its spare time
+    /// here.
+    pub fn idle(&mut self, duration: Duration) -> io::Result<()> {
+        self.link.idle(duration)
+    }
+
+    /// Stream names and numbers, for diagnosis.
+    pub fn streams(&self) -> &[(String, u32)] {
+        self.link.streams()
     }
 
     /// The oldest line of the firmware's log not yet taken.
@@ -182,6 +195,7 @@ mod tests {
     use crate::camera::{control, depthai, uvc};
     use crate::v4l2::{self, Pod};
     use std::os::fd::AsRawFd;
+    use std::sync::mpsc;
 
     fn device(product: u16, version: u16) -> Device {
         Device {
@@ -313,123 +327,277 @@ mod tests {
         running
     }
 
-    /// Needs a camera and the firmware file (see `firmware::path`):
-    /// `cargo test -- --ignored --nocapture streams_video`.
-    ///
-    /// Loads the firmware, starts the pipeline, reads five seconds of video
-    /// and sends the camera back to its factory app. Set `C1_FRAME_DUMP` to
-    /// a path to keep one frame's brightness plane (1920 × 1080 bytes).
-    #[test]
-    #[ignore = "loads firmware into a connected Opal C1"]
-    fn starts_pipeline_and_streams_video() {
-        let start = Instant::now();
-        let at = || start.elapsed().as_secs_f32();
-        let running = boot_firmware(start);
-        let _restore = Restore;
+    /// The camera's video node, streaming NV12 at 1080p or the nearest
+    /// size it offers.
+    struct Video {
+        file: std::fs::File,
+        buffers: Vec<v4l2::Mapping>,
+        width: usize,
+        height: usize,
+        stride: usize,
+    }
 
-        let settings = crate::settings::Settings::default();
-        let camera = pipeline::Camera::opal(control::initial(&settings));
-        let mut session = Session::start(&running, &camera).expect("the pipeline did not start");
-        eprintln!("+{:.2} s: pipeline started", at());
-        let sensors = session.call("getCameraSensorNames", Vec::new());
-        eprintln!(
-            "+{:.2} s: sensors: {:?}",
-            at(),
-            sensors.map(|reply| String::from_utf8_lossy(&reply).into_owned())
-        );
-
-        let mut nodes = Vec::new();
-        for _ in 0..20 {
-            nodes = uvc::discover();
-            if !nodes.is_empty() {
-                break;
+    impl Video {
+        fn open() -> Self {
+            let nodes = uvc::discover();
+            let (name, node) = nodes.first().expect("no video node");
+            let file = v4l2::open(node).expect("could not open the video node");
+            let fd = file.as_raw_fd();
+            let mut pix = v4l2::PixFormat::zeroed();
+            (pix.width, pix.height, pix.pixelformat) = (1920, 1080, v4l2::PIX_FMT_NV12);
+            let mut format = v4l2::Format::capture(pix);
+            v4l2::ioctl(fd, &v4l2::S_FMT, &mut format).expect("format refused");
+            let pix = format.pix();
+            assert_eq!(pix.pixelformat, v4l2::PIX_FMT_NV12);
+            eprintln!("  {name} at {}: {} x {}", node.display(), pix.width, pix.height);
+            let mut request = v4l2::RequestBuffers::zeroed();
+            (request.count, request.type_, request.memory) = (3, v4l2::BUF_TYPE_VIDEO_CAPTURE, v4l2::MEMORY_MMAP);
+            v4l2::ioctl(fd, &v4l2::REQBUFS, &mut request).expect("no buffers");
+            let mut buffers = Vec::new();
+            for index in 0..request.count {
+                let mut buffer = v4l2::Buffer::mmap_capture(index);
+                v4l2::ioctl(fd, &v4l2::QUERYBUF, &mut buffer).unwrap();
+                buffers.push(v4l2::Mapping::new(&file, buffer.offset(), buffer.length as usize).unwrap());
+                v4l2::ioctl(fd, &v4l2::QBUF, &mut buffer).unwrap();
             }
-            session
-                .keep_alive()
-                .expect("link lost while waiting for the video node");
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        eprintln!("+{:.2} s: video nodes: {nodes:?}", at());
-        let (_, node) = nodes.first().expect("no video node appeared");
-
-        let file = v4l2::open(node).expect("could not open the video node");
-        let fd = file.as_raw_fd();
-        let mut pix = v4l2::PixFormat::zeroed();
-        (pix.width, pix.height, pix.pixelformat) = (1920, 1080, v4l2::PIX_FMT_NV12);
-        let mut format = v4l2::Format::capture(pix);
-        v4l2::ioctl(fd, &v4l2::S_FMT, &mut format).expect("format refused");
-        let pix = format.pix();
-        eprintln!(
-            "+{:.2} s: format {} x {}, stride {}",
-            at(),
-            pix.width,
-            pix.height,
-            pix.bytesperline
-        );
-        let mut request = v4l2::RequestBuffers::zeroed();
-        (request.count, request.type_, request.memory) = (3, v4l2::BUF_TYPE_VIDEO_CAPTURE, v4l2::MEMORY_MMAP);
-        v4l2::ioctl(fd, &v4l2::REQBUFS, &mut request).expect("no buffers");
-        let mut buffers = Vec::new();
-        for index in 0..request.count {
-            let mut buffer = v4l2::Buffer::mmap_capture(index);
-            v4l2::ioctl(fd, &v4l2::QUERYBUF, &mut buffer).unwrap();
-            buffers.push(v4l2::Mapping::new(&file, buffer.offset(), buffer.length as usize).unwrap());
-            v4l2::ioctl(fd, &v4l2::QBUF, &mut buffer).unwrap();
-        }
-        let mut stream = v4l2::BUF_TYPE_VIDEO_CAPTURE as i32;
-        v4l2::ioctl(fd, &v4l2::STREAMON, &mut stream).expect("stream did not start");
-        eprintln!("+{:.2} s: stream on", at());
-
-        let (mut frames, mut bad, mut first_frame, mut brightness) = (0, 0, None, 0.0);
-        let capture = Instant::now();
-        let mut fed = Instant::now();
-        while capture.elapsed() < Duration::from_secs(5) {
-            if fed.elapsed() > Duration::from_millis(400) {
-                session.keep_alive().expect("link lost while streaming");
-                fed = Instant::now();
-                while let Some(line) = session.take_log() {
-                    eprintln!("  firmware: {line}");
-                }
+            let mut stream = v4l2::BUF_TYPE_VIDEO_CAPTURE as i32;
+            v4l2::ioctl(fd, &v4l2::STREAMON, &mut stream).expect("stream did not start");
+            Self {
+                file,
+                buffers,
+                width: pix.width as usize,
+                height: pix.height as usize,
+                stride: pix.bytesperline as usize,
             }
+        }
+
+        /// The next good frame, if one arrives within a tenth of a second.
+        fn frame(&mut self) -> Option<Picture> {
+            let fd = self.file.as_raw_fd();
             if !v4l2::wait_readable(fd, 100).expect("video node failed") {
-                continue;
+                return None;
             }
             let mut buffer = v4l2::Buffer::mmap_capture(0);
-            if v4l2::ioctl(fd, &v4l2::DQBUF, &mut buffer).is_err() {
-                continue;
+            v4l2::ioctl(fd, &v4l2::DQBUF, &mut buffer).ok()?;
+            let data = self.buffers[buffer.index as usize].bytes(buffer.bytesused as usize);
+            let complete = data.len() >= self.stride * self.height * 3 / 2;
+            let picture = (buffer.flags & v4l2::BUF_FLAG_ERROR == 0 && complete).then(|| {
+                let rows = data.chunks(self.stride).take(self.height * 3 / 2);
+                let nv12 = rows.flat_map(|row| &row[..self.width]).copied().collect();
+                Picture {
+                    nv12,
+                    width: self.width,
+                    height: self.height,
+                }
+            });
+            v4l2::ioctl(fd, &v4l2::QBUF, &mut buffer).unwrap();
+            picture
+        }
+    }
+
+    impl Drop for Video {
+        fn drop(&mut self) {
+            let mut stream = v4l2::BUF_TYPE_VIDEO_CAPTURE as i32;
+            let _ = v4l2::ioctl(self.file.as_raw_fd(), &v4l2::STREAMOFF, &mut stream);
+        }
+    }
+
+    /// One frame: the brightness plane, then half-height rows of blue and
+    /// red colour differences in turn.
+    struct Picture {
+        nv12: Vec<u8>,
+        width: usize,
+        height: usize,
+    }
+
+    impl Picture {
+        fn mean(values: impl Iterator<Item = u8>) -> f64 {
+            let (sum, count) = values.fold((0.0, 0.0), |(sum, count), value| (sum + f64::from(value), count + 1.0));
+            sum / count
+        }
+
+        fn brightness(&self) -> f64 {
+            Self::mean(self.nv12[..self.width * self.height].iter().copied())
+        }
+
+        /// Mean blue and red colour difference; 128 each is grey.
+        fn colour(&self) -> (f64, f64) {
+            let chroma = &self.nv12[self.width * self.height..];
+            (
+                Self::mean(chroma.iter().copied().step_by(2)),
+                Self::mean(chroma.iter().copied().skip(1).step_by(2)),
+            )
+        }
+
+        /// Mean brightness step between neighbouring pixels in the middle of
+        /// the frame: higher when the picture is in focus.
+        fn detail(&self) -> f64 {
+            let rows = self
+                .nv12
+                .chunks(self.width)
+                .take(self.height * 3 / 4)
+                .skip(self.height / 4);
+            let middle = rows.flat_map(|row| row[self.width / 4..self.width * 3 / 4].windows(2));
+            Self::mean(middle.map(|pair| pair[0].abs_diff(pair[1])))
+        }
+
+        fn describe(&self, label: &str) -> String {
+            if let Some(directory) = std::env::var_os("C1_FRAME_DUMP") {
+                let name = format!("{label}-{}x{}.nv12", self.width, self.height);
+                std::fs::write(std::path::Path::new(&directory).join(name), &self.nv12).unwrap();
             }
-            if buffer.flags & v4l2::BUF_FLAG_ERROR != 0 {
-                bad += 1;
-            } else {
-                frames += 1;
-                first_frame.get_or_insert(at());
-                // Keep a frame from after exposure has settled.
-                if frames == 90 {
-                    let data = buffers[buffer.index as usize].bytes(buffer.bytesused as usize);
-                    let rows = data.chunks(pix.bytesperline as usize).take(1080);
-                    let luma: Vec<u8> = rows.flat_map(|row| &row[..1920]).copied().collect();
-                    brightness = luma.iter().map(|&y| f64::from(y)).sum::<f64>() / luma.len() as f64;
-                    if let Some(path) = std::env::var_os("C1_FRAME_DUMP") {
-                        std::fs::write(path, &luma).unwrap();
+            let (blue, red) = self.colour();
+            format!(
+                "brightness {:.1}, blue {blue:.1}, red {red:.1}, detail {:.2}",
+                self.brightness(),
+                self.detail()
+            )
+        }
+    }
+
+    /// A session on its own thread, where it can attend to the camera
+    /// without pause, as the application will run it.
+    struct Worker {
+        messages: mpsc::Sender<Vec<u8>>,
+        log: mpsc::Receiver<String>,
+        thread: std::thread::JoinHandle<io::Result<()>>,
+    }
+
+    impl Worker {
+        fn start(mut session: Session) -> Self {
+            let (messages, inbox) = mpsc::channel::<Vec<u8>>();
+            let (outbox, log) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                loop {
+                    session.idle(Duration::from_millis(50))?;
+                    while let Some(line) = session.take_log() {
+                        let _ = outbox.send(line);
+                    }
+                    match inbox.try_recv() {
+                        Ok(message) => session.control(&message)?,
+                        Err(mpsc::TryRecvError::Empty) => {}
+                        Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                     }
                 }
-            }
-            v4l2::ioctl(fd, &v4l2::QBUF, &mut buffer).unwrap();
+            });
+            Self { messages, log, thread }
         }
-        let _ = v4l2::ioctl(fd, &v4l2::STREAMOFF, &mut stream);
-        drop(buffers);
-        drop(file);
-        eprintln!(
-            "+{:.2} s: {frames} good frames and {bad} bad in 5 s, first at {first_frame:?}, mean brightness {brightness:.0}",
-            at()
-        );
 
-        drop(session);
+        fn stop(self) {
+            drop(self.messages);
+            self.thread.join().unwrap().expect("the session failed");
+        }
+    }
+
+    /// Read video for a while and return the last frame, with the lens
+    /// positions the firmware logged meanwhile.
+    fn watch(video: &mut Video, worker: Option<&Worker>, seconds: f32) -> (Picture, Vec<u32>) {
+        let start = Instant::now();
+        let (mut last, mut frames, mut lens) = (None, 0, Vec::new());
+        while start.elapsed().as_secs_f32() < seconds {
+            for line in worker.iter().flat_map(|worker| worker.log.try_iter()) {
+                if std::env::var_os("C1_FIRMWARE_LOG").is_some() {
+                    let text: String = line.chars().take(700).collect();
+                    eprintln!("    [{:.2}] {text}", start.elapsed().as_secs_f32());
+                }
+                let positions = line.split("vcm:").skip(1);
+                lens.extend(positions.filter_map(|rest| rest.split_whitespace().next()?.parse::<u32>().ok()));
+            }
+            assert!(
+                !worker.is_some_and(|worker| worker.thread.is_finished()),
+                "the session ended"
+            );
+            if let Some(picture) = video.frame() {
+                last = Some(picture);
+                frames += 1;
+            }
+        }
+        assert!(frames as f32 > seconds * 20.0, "only {frames} frames in {seconds} s");
+        (last.unwrap(), lens)
+    }
+
+    /// Needs a camera and the firmware file (see `firmware::path`):
+    /// `cargo test -- --ignored --nocapture controls`.
+    ///
+    /// Loads the firmware, starts the pipeline, and checks that focus and
+    /// white balance commands change the picture, then sends the camera back
+    /// to its factory app. Takes about 45 seconds. Point the camera at
+    /// something with detail and colour. Set `C1_FRAME_DUMP` to a directory
+    /// to keep a frame from each step, and `C1_FIRMWARE_LOG` to see what the
+    /// firmware prints.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn controls_change_the_picture() {
+        use crate::settings::Settings;
+        let start = Instant::now();
+        let at = || start.elapsed().as_secs_f32();
+
+        // The factory app's picture of the same scene, for comparison.
+        let mut video = Video::open();
+        let (factory, _) = watch(&mut video, None, 3.0);
+        eprintln!("+{:.2} s: factory app: {}", at(), factory.describe("0-factory"));
+        drop(video);
+
+        let running = boot_firmware(start);
+        let _restore = Restore;
+        let automatic = Settings::default();
+        let camera = pipeline::Camera::opal(control::initial(&automatic));
+        let session = Session::start(&running, &camera).expect("the pipeline did not start");
+        eprintln!("  streams: {:?}", session.streams());
+        let worker = Worker::start(session);
+        eprintln!("+{:.2} s: pipeline started", at());
+        for _ in 0..20 {
+            if !uvc::discover().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let mut video = Video::open();
+        let mut step = |label: &str, message: Option<Vec<u8>>, seconds: f32| {
+            if let Some(message) = message {
+                worker.messages.send(message).expect("the session ended");
+            }
+            let (picture, lens) = watch(&mut video, Some(&worker), seconds);
+            eprintln!("+{:.2} s: {label}: {}; lens {lens:?}", at(), picture.describe(label));
+            (picture, lens)
+        };
+
+        step("1-automatic", None, 8.0);
+
+        let manual_focus = |lens_position| Settings {
+            auto_focus: false,
+            lens_position,
+            ..automatic
+        };
+        let (far, far_lens) = step("2-focus-0", Some(control::focus(&manual_focus(0))), 2.0);
+        let (near, near_lens) = step("3-focus-255", Some(control::focus(&manual_focus(255))), 2.0);
+        step("4-focus-130", Some(control::focus(&manual_focus(130))), 2.0);
+        let (_, auto_lens) = step("5-focus-auto", Some(control::focus(&automatic)), 6.0);
+
+        let manual_white = |white_balance| Settings {
+            auto_white_balance: false,
+            white_balance,
+            ..automatic
+        };
+        let (warm, _) = step("6-white-2500", Some(control::white_balance(&manual_white(2500))), 2.0);
+        let (cool, _) = step("7-white-9000", Some(control::white_balance(&manual_white(9000))), 2.0);
+        step("8-white-auto", Some(control::white_balance(&automatic)), 3.0);
+
+        drop(video);
+        worker.stop();
         eprintln!("+{:.2} s: reboot request: {:?}", at(), reboot_to_bootloader(&running));
         match wait_for(Stage::Factory, 45) {
             Some(factory) => eprintln!("+{:.2} s: back in the factory app: {factory:x?}", at()),
             None => panic!("still {:?}; unplug the camera to restore it", find()),
         }
-        assert!(frames > 100, "expected about 150 frames, got {frames}");
+
+        assert_eq!(far_lens.last(), Some(&0), "the lens did not go to 0");
+        assert_eq!(near_lens.last(), Some(&255), "the lens did not go to 255");
+        assert!(!auto_lens.is_empty(), "autofocus did not move the lens again");
+        let ratio = far.detail() / near.detail();
+        assert!(!(0.9..1.1).contains(&ratio), "focus at both ends looks the same");
+        let ((warm_blue, warm_red), (cool_blue, cool_red)) = (warm.colour(), cool.colour());
+        let shift = (warm_blue - cool_blue).abs() + (warm_red - cool_red).abs();
+        assert!(shift > 6.0, "white balance barely changed the colour: {shift:.1}");
     }
 }
