@@ -21,10 +21,19 @@
     "source=${localEnv:XDG_RUNTIME_DIR}/${localEnv:WAYLAND_DISPLAY:wayland-0},target=/run/user/0/wayland-0,type=bind",
     // Read-only stops the container removing the host's device nodes; the
     // devices themselves can still be opened for writing.
-    "source=/dev/bus/usb,target=/dev/bus/usb,type=bind,readonly"
+    "source=/dev/bus/usb,target=/dev/bus/usb,type=bind,readonly",
+    // Named volumes, so Git settings and Claude Code's login, history and
+    // memory survive a container rebuild.
+    "source=c1-controller-git,target=/root/.config/git,type=volume",
+    "source=c1-controller-claude,target=/root/.claude,type=volume"
   ],
   "containerEnv": {
     "XDG_RUNTIME_DIR": "/run/user/0",
-    "WAYLAND_DISPLAY": "wayland-0"
+    "WAYLAND_DISPLAY": "wayland-0",
+    // Point both tools at the volumes above. Without these, Git writes to
+    // ~/.gitconfig and Claude Code keeps part of its state in ~/.claude.json,
+    // and both files are lost with the container.
+    "GIT_CONFIG_GLOBAL": "/root/.config/git/config",
+    "CLAUDE_CONFIG_DIR": "/root/.claude"
   }
 }
