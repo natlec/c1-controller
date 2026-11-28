@@ -22,6 +22,9 @@ pub struct Device {
     pub bus: u32,
     /// Number on its bus. A device gets a new one each time it re-enumerates.
     pub number: u32,
+    /// Link speed in megabits a second: 480 for USB 2, 5000 and up for
+    /// USB 3.
+    pub speed: u32,
 }
 
 impl Device {
@@ -53,6 +56,8 @@ pub fn devices(vendor: u16) -> Vec<Device> {
                 version: hex("bcdDevice")?,
                 bus: decimal("busnum")?,
                 number: decimal("devnum")?,
+                // "1.5" for the slowest devices; the rest are whole numbers.
+                speed: attribute(&path, "speed")?.parse::<f32>().ok()? as u32,
             })
         })
         .filter(|device| device.vendor == vendor)
@@ -275,6 +280,7 @@ mod tests {
             version: 0x0200,
             bus: 8,
             number: 2,
+            speed: 5000,
         };
         assert_eq!(device.node(), PathBuf::from("/dev/bus/usb/008/002"));
     }

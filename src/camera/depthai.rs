@@ -55,21 +55,23 @@ fn image(config: &[u8], firmware: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Make the webcam offer only 1920 × 1080. Returns how many frame entries
-/// were rewritten.
+/// Make the webcam offer only one size, which must be one the firmware
+/// already offers. Returns how many frame entries were rewritten.
 ///
 /// The firmware chooses its output size from the *position* of the frame
 /// size an application asks for (4K, 1440p, 1080p, 720p) and only streams
 /// when that agrees with the pipeline. Rewriting every entry as the 1080p
 /// one means any request gets the 1080p the pipeline produces. The firmware
 /// holds a copy of the descriptors for each USB speed.
-pub fn patch_frame_sizes(firmware: &mut [u8]) -> usize {
+pub fn patch_frame_sizes(firmware: &mut [u8], (width, height): (u16, u16)) -> usize {
     // The NV12 format descriptor; four frame descriptors follow it.
     const FORMAT: [u8; 9] = [0x1b, 0x24, 0x04, 0x01, 0x04, b'N', b'V', b'1', b'2'];
     const FORMAT_LENGTH: usize = 0x1b;
     const FRAME_LENGTH: usize = 0x1e;
-    // Width 1920 and height 1080, little-endian, at byte 5 of a frame.
-    const SIZE_1080P: [u8; 4] = [0x80, 0x07, 0x38, 0x04];
+    // Width and height, little-endian, at byte 5 of a frame.
+    let [w0, w1] = width.to_le_bytes();
+    let [h0, h1] = height.to_le_bytes();
+    let size = [w0, w1, h0, h1];
 
     let mut patched = 0;
     let mut from = 0;
@@ -88,7 +90,7 @@ pub fn patch_frame_sizes(firmware: &mut [u8]) -> usize {
             })
             .map(|(_, at)| at)
             .collect();
-        let Some(&source) = frames.iter().find(|&&at| firmware[at + 5..at + 9] == SIZE_1080P) else {
+        let Some(&source) = frames.iter().find(|&&at| firmware[at + 5..at + 9] == size) else {
             continue;
         };
         for at in frames {
@@ -154,20 +156,51 @@ mod tests {
         }
         let before = firmware.clone();
         let first = 64 + 0x1b;
-        assert_eq!(patch_frame_sizes(&mut firmware), 3);
+        assert_eq!(patch_frame_sizes(&mut firmware, (1920, 1080)), 3);
         assert_eq!(firmware.len(), before.len());
         assert_eq!(firmware[..first], before[..first]);
         for frame in firmware[first..].chunks(0x1e) {
             assert_eq!(frame, &before[first + 2 * 0x1e..first + 3 * 0x1e]);
         }
-        assert_eq!(patch_frame_sizes(&mut firmware), 0);
+        assert_eq!(patch_frame_sizes(&mut firmware, (1920, 1080)), 0);
     }
 
     #[test]
     fn frame_patch_survives_a_cut_off_block() {
         let mut firmware = hex("1B2404 0104 4E563132");
-        assert_eq!(patch_frame_sizes(&mut firmware), 0);
+        assert_eq!(patch_frame_sizes(&mut firmware, (1920, 1080)), 0);
         firmware.resize(0x1b + 10, 0);
-        assert_eq!(patch_frame_sizes(&mut firmware), 0);
+        assert_eq!(patch_frame_sizes(&mut firmware, (1920, 1080)), 0);
+    }
+
+    #[test]
+    fn frame_sizes_can_become_any_size_on_offer_and_no_other() {
+        let block = || {
+            let mut firmware = hex("1B2404 0104 4E563132");
+            firmware.resize(0x1b, 0);
+            for (index, (width, height)) in [(3840u16, 2160u16), (2560, 1440), (1920, 1080), (1280, 720)]
+                .into_iter()
+                .enumerate()
+            {
+                let mut frame = [0; 0x1e];
+                frame[..4].copy_from_slice(&[0x1e, 0x24, 0x05, index as u8 + 1]);
+                frame[5..7].copy_from_slice(&width.to_le_bytes());
+                frame[7..9].copy_from_slice(&height.to_le_bytes());
+                firmware.extend(frame);
+            }
+            firmware
+        };
+        for (position, size) in crate::settings::SIZES.into_iter().enumerate() {
+            let mut firmware = block();
+            assert_eq!(patch_frame_sizes(&mut firmware, size), 3);
+            // Every entry now carries the chosen one's number and size.
+            for frame in firmware[0x1b..].chunks(0x1e) {
+                assert_eq!(frame[3] as usize, position + 1);
+                assert_eq!(frame[5..7], size.0.to_le_bytes());
+            }
+        }
+        let mut firmware = block();
+        assert_eq!(patch_frame_sizes(&mut firmware, (640, 480)), 0);
+        assert_eq!(firmware, block());
     }
 }

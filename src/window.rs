@@ -414,6 +414,8 @@ impl Ui {
         self.mode_row.set_model(Some(&gtk::StringList::new(&labels)));
         self.mode_row.set_selected(preferred as u32);
         self.mode_row.set_sensitive(!modes.is_empty());
+        // With one size on offer there is nothing to choose.
+        self.mode_row.set_visible(modes.len() != 1);
         self.syncing.set(false);
         self.modes.replace(modes);
     }

@@ -23,12 +23,14 @@ camera. The **Unlock Focus and White Balance** switch turns that off and on.
 | Exposure mode; exposure time and gain in manual mode | Not offered | Adjustable |
 | Autofocus on/off, manual focus | Not offered | Adjustable |
 | White balance, automatic or manual | Not offered | Adjustable |
-| Preview | 720p to 4K; frames above 1080p are shown at half size | 1080p |
+| Output size | Chosen by each app, 720p to 4K | One size for every app: 720p, 1080p (the default), 1440p or 4K, all at 30 fps |
+| Preview | Frames above 1080p are shown at half size | The same |
 
 Unlocking takes about three seconds, during which the camera restarts and
 other apps lose its picture. Locking again takes about seventeen. Closing the
 app, or stopping it with Ctrl+C, hands the camera back to its factory mode.
-Focus and white balance choices are saved in
+Changing **Output Resolution** restarts the firmware, which takes about
+four seconds. Focus, white balance and output size choices are saved in
 `~/.config/c1-controller/settings`.
 
 The first time it is unlocked, the app asks before downloading the firmware

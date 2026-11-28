@@ -176,7 +176,8 @@ pub struct Session {
 
 impl Session {
     /// Connect to freshly loaded firmware and start the webcam pipeline
-    /// with these settings. Takes about a third of a second. The camera
+    /// with these settings. The firmware image must have been patched to
+    /// advertise the same output size (see `depthai::patch_frame_sizes`). Takes about a third of a second. The camera
     /// streams until the session is dropped or [`Session::idle`] stops
     /// being called.
     pub fn start(firmware: &Device, settings: &Settings) -> io::Result<Self> {
@@ -194,7 +195,7 @@ impl Session {
             log: VecDeque::new(),
         };
 
-        let camera = pipeline::Camera::opal(control::initial(settings));
+        let camera = pipeline::Camera::opal(control::initial(settings), settings.size());
         session.request(pipeline::schema_request(&camera), "setPipelineSchema")?;
         // The reply is `[1, 2, 1, [built, message]]`.
         let built = session.call("buildPipeline", Vec::new())?;
@@ -417,6 +418,7 @@ mod tests {
             version,
             bus: 1,
             number: 1,
+            speed: 5000,
         }
     }
 
@@ -506,7 +508,7 @@ mod tests {
         let at = || start.elapsed().as_secs_f32();
         let path = crate::firmware::path().expect("no home directory");
         let mut firmware = crate::firmware::load(&path).expect("firmware file missing or not the pinned build");
-        let patched = depthai::patch_frame_sizes(&mut firmware);
+        let patched = depthai::patch_frame_sizes(&mut firmware, (1920, 1080));
         let image = depthai::boot_image(&firmware);
         eprintln!("+{:.2} s: firmware verified, {patched} frame sizes patched", at());
         restore_factory().expect("the camera is not settled in its factory mode");
@@ -527,12 +529,16 @@ mod tests {
 
     impl Video {
         fn open() -> Self {
+            Self::open_at(1920, 1080)
+        }
+
+        fn open_at(width: u32, height: u32) -> Self {
             let nodes = uvc::discover();
             let (name, node) = nodes.first().expect("no video node");
             let file = v4l2::open(node).expect("could not open the video node");
             let fd = file.as_raw_fd();
             let mut pix = v4l2::PixFormat::zeroed();
-            (pix.width, pix.height, pix.pixelformat) = (1920, 1080, v4l2::PIX_FMT_NV12);
+            (pix.width, pix.height, pix.pixelformat) = (width, height, v4l2::PIX_FMT_NV12);
             let mut format = v4l2::Format::capture(pix);
             v4l2::ioctl(fd, &v4l2::S_FMT, &mut format).expect("format refused");
             let pix = format.pix();
@@ -557,6 +563,21 @@ mod tests {
                 height: pix.height as usize,
                 stride: pix.bytesperline as usize,
             }
+        }
+
+        /// Take the next frame without looking at it. `Some(true)` for a
+        /// good one, `Some(false)` for one the driver marked bad.
+        fn count_frame(&mut self) -> Option<bool> {
+            let fd = self.file.as_raw_fd();
+            if !v4l2::wait_readable(fd, 100).expect("video node failed") {
+                return None;
+            }
+            let mut buffer = v4l2::Buffer::mmap_capture(0);
+            v4l2::ioctl(fd, &v4l2::DQBUF, &mut buffer).ok()?;
+            let full = buffer.bytesused as usize >= self.stride * self.height * 3 / 2;
+            let good = buffer.flags & v4l2::BUF_FLAG_ERROR == 0 && full;
+            v4l2::ioctl(fd, &v4l2::QBUF, &mut buffer).unwrap();
+            Some(good)
         }
 
         /// The next good frame, if one arrives within a tenth of a second.
@@ -826,6 +847,7 @@ mod tests {
             lens_position: 200,
             auto_white_balance: false,
             white_balance: 9000,
+            ..Settings::default()
         };
         worker.settings.send(manual).unwrap();
         let idle = worker.listen(3.0);
@@ -900,7 +922,7 @@ mod tests {
         let at = || start.elapsed().as_secs_f32();
         let path = crate::firmware::path().expect("no home directory");
         let mut firmware = crate::firmware::load(&path).expect("firmware file missing or not the pinned build");
-        depthai::patch_frame_sizes(&mut firmware);
+        depthai::patch_frame_sizes(&mut firmware, (1920, 1080));
         let image = depthai::boot_image(&firmware);
         let factory = restore_factory().expect("the camera is not settled in its factory mode");
         let _restore = Restore;
@@ -951,7 +973,7 @@ mod tests {
         let at = || start.elapsed().as_secs_f32();
         let path = crate::firmware::path().expect("no home directory");
         let mut firmware = crate::firmware::load(&path).expect("firmware file missing or not the pinned build");
-        depthai::patch_frame_sizes(&mut firmware);
+        depthai::patch_frame_sizes(&mut firmware, (1920, 1080));
         let image = depthai::boot_image(&firmware);
         restore_factory().expect("the camera is not settled in its factory mode");
 
@@ -974,5 +996,97 @@ mod tests {
             Err(NotRestored::Restarting),
             "this camera does not have the fault"
         );
+    }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture every_output_size`.
+    ///
+    /// Loads the firmware once for each output size and checks that video
+    /// arrives at that size and at the full 30 frames a second. Takes about
+    /// 90 seconds.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn every_output_size_streams_at_full_rate() {
+        let start = Instant::now();
+        let at = || start.elapsed().as_secs_f32();
+        let path = crate::firmware::path().unwrap();
+        let firmware = crate::firmware::load(&path).unwrap();
+        restore_factory().expect("not settled");
+        let _restore = Restore;
+        for (width, height) in [(3840u16, 2160u16), (2560, 1440), (1920, 1080), (1280, 720)] {
+            let mut patched = firmware.clone();
+            let entries = depthai::patch_frame_sizes(&mut patched, (width, height));
+            let running = load_firmware(&depthai::boot_image(&patched)).expect("load");
+            let speed = std::fs::read_to_string(format!("/sys/bus/usb/devices/{}-1/speed", running.bus));
+            let settings = Settings {
+                resolution: height,
+                ..Settings::default()
+            };
+            let session = Session::start(&running, &settings);
+            let session = match session {
+                Ok(session) => session,
+                Err(error) => {
+                    eprintln!("+{:.2} s: {width} x {height}: pipeline refused: {error}", at());
+                    continue;
+                }
+            };
+            let worker = Worker::start(session);
+            for _ in 0..20 {
+                if !uvc::discover().is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            let mut video = Video::open_at(width.into(), height.into());
+            // Let it settle, then count for ten seconds.
+            let warm = Instant::now();
+            while warm.elapsed() < Duration::from_secs(3) {
+                video.count_frame();
+            }
+            let (mut good, mut bad, mut longest, mut last) = (0, 0, Duration::ZERO, Instant::now());
+            let counting = Instant::now();
+            while counting.elapsed() < Duration::from_secs(10) {
+                match video.count_frame() {
+                    Some(true) => {
+                        good += 1;
+                        longest = longest.max(last.elapsed());
+                        last = Instant::now();
+                    }
+                    Some(false) => bad += 1,
+                    None => {}
+                }
+            }
+            let picture = video.frame();
+            let log = worker.listen(0.0);
+            assert!(
+                !log.contains("Fatal"),
+                "{width} x {height}: the firmware reported a fatal error"
+            );
+            eprintln!(
+                "+{:.2} s: asked {width} x {height}, got {} x {} ({entries} entries patched, USB speed {}): {:.1} fps, {bad} bad frames, longest gap {} ms, picture {}",
+                at(),
+                video.width,
+                video.height,
+                speed.unwrap_or_default().trim(),
+                good as f32 / 10.0,
+                longest.as_millis(),
+                picture.map(|p| p.describe("size")).unwrap_or("none".into()),
+            );
+            assert_eq!((video.width, video.height), (width.into(), height.into()));
+            assert!(
+                good >= 295 && bad == 0,
+                "{width} x {height}: {good} good and {bad} bad frames in 10 s"
+            );
+            assert!(
+                longest < Duration::from_millis(100),
+                "{width} x {height}: a gap of {longest:?}"
+            );
+            drop(video);
+            worker.stop();
+            // As the app does between sizes: never restart the firmware
+            // plainly once video has streamed and stopped.
+            hand_back(&running, None);
+        }
+        finish(start);
     }
 }

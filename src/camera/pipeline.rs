@@ -27,9 +27,23 @@ pub struct Camera {
 }
 
 impl Camera {
-    /// The Opal C1 as Opal's own application sets it up, with the 4K sensor
-    /// picture scaled down to 1080p.
-    pub fn opal(initial_control: Vec<u8>) -> Self {
+    /// The Opal C1 as Opal's own application sets it up, at one of the
+    /// output sizes the firmware knows: the sensor's 4K picture as it is, or
+    /// scaled down to 1440p, 1080p or 720p.
+    pub fn opal(initial_control: Vec<u8>, size: (u16, u16)) -> Self {
+        let isp_scale = match size.1 {
+            2160 => [0; 4],
+            1440 => [2, 3, 2, 3],
+            720 => [1, 3, 1, 3],
+            _ => [1, 2, 1, 2],
+        };
+        let mut camera = Self::opal_1080p(initial_control);
+        camera.video_size = (size.0.into(), size.1.into());
+        camera.isp_scale = isp_scale;
+        camera
+    }
+
+    fn opal_1080p(initial_control: Vec<u8>) -> Self {
         const RESOLUTION_4K: i32 = 2;
         const ROTATE_180: i32 = 3; // the sensor is mounted upside down
         Self {
@@ -232,10 +246,15 @@ mod tests {
 
     #[test]
     fn opal_settings_change_only_what_they_should() {
-        let opal = camera_properties(&Camera::opal(control::untouched()));
+        let opal = camera_properties(&Camera::opal(control::untouched(), (1920, 1080)));
         assert_eq!(opal[..2], [0xb9, 24]);
         // 1/2 scale in both directions ends the structure.
         assert_eq!(opal[opal.len() - 6..], [0xb9, 4, 1, 2, 1, 2]);
+        // 4K is the sensor's own size, with no scaling.
+        let full = Camera::opal(control::untouched(), (3840, 2160));
+        assert_eq!((full.video_size, full.isp_scale), ((3840, 2160), [0; 4]));
+        assert_eq!(Camera::opal(control::untouched(), (2560, 1440)).isp_scale, [2, 3, 2, 3]);
+        assert_eq!(Camera::opal(control::untouched(), (1280, 720)).isp_scale, [1, 3, 1, 3]);
         let lit = uvc_properties(true);
         assert_eq!(lit[..9], [0xb9, 3, 0xbb, 3, 58, 0, 37, 0, 34]);
     }

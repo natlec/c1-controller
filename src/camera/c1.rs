@@ -21,7 +21,7 @@ use super::opal::{self, NotRestored, Session};
 use super::uvc::{self, UvcCamera};
 use super::{Camera, Control, Group, Kind, Prompt, depthai};
 use crate::firmware;
-use crate::settings::{Settings, WHITE_BALANCE_MAX, WHITE_BALANCE_MIN};
+use crate::settings::{SIZES, Settings, WHITE_BALANCE_MAX, WHITE_BALANCE_MIN};
 use gtk::gio;
 use gtk::gio::prelude::*;
 
@@ -36,6 +36,7 @@ const AUTO_WHITE_BALANCE: u32 = 4;
 const WHITE_BALANCE: u32 = 5;
 /// Not a control that is shown: set when the user agrees to the download.
 const DOWNLOAD_AND_UNLOCK: u32 = 6;
+const RESOLUTION: u32 = 7;
 
 /// Whether a C1 is connected, in any of its boot stages.
 pub fn present() -> bool {
@@ -66,6 +67,8 @@ enum Command {
         download: bool,
     },
     Set(Settings),
+    /// Start the firmware again, for a setting it only reads at the start.
+    Restart(Settings),
     Lock,
 }
 
@@ -238,9 +241,24 @@ impl Camera for C1Camera {
                 unlocked && !s.auto_white_balance,
             ),
         ]);
-        // Focus and white balance only exist once the camera is unlocked.
+        // Focus, white balance and the choice of size only exist once the
+        // camera is unlocked.
         if !unlocked {
             controls.retain(|control| !ours(control));
+        } else {
+            let label = |(width, height): (u16, u16)| {
+                let name = if height == 2160 { " (4K)" } else { "" };
+                (i64::from(height), format!("{width} × {height}{name}"))
+            };
+            controls.push(Control {
+                id: RESOLUTION,
+                name: "Output Resolution".into(),
+                group: Group::Firmware,
+                kind: Kind::Choice(SIZES.map(label).to_vec()),
+                value: s.resolution.into(),
+                default: defaults.resolution.into(),
+                enabled: true,
+            });
         }
         Ok(controls)
     }
@@ -279,6 +297,27 @@ impl Camera for C1Camera {
                 }
                 self.save();
                 self.send(Command::Set(self.settings))
+            }
+            RESOLUTION => {
+                let height = u16::try_from(value).map_err(out_of_range)?;
+                if !SIZES.iter().any(|size| size.1 == height) {
+                    return Err(io::Error::from_raw_os_error(libc::ERANGE));
+                }
+                if height == self.settings.resolution {
+                    return Ok(());
+                }
+                self.settings.resolution = height;
+                self.save();
+                match self.seen {
+                    // The firmware fixes its output size when it starts.
+                    State::Unlocked => {
+                        self.uvc = None;
+                        self.node = None;
+                        lock(&self.shared).state = State::Busy(STARTING);
+                        self.send(Command::Restart(self.settings))
+                    }
+                    _ => Ok(()),
+                }
             }
             _ => match &mut self.uvc {
                 Some(uvc) => uvc.set(id, value),
@@ -362,6 +401,10 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 }
 
 const STARTING: &str = "Starting the camera…";
+/// Megabits a second from which a link is USB 3.
+const USB3: u32 = 5000;
+const SLOW_LINK: &str =
+    "The camera is on a USB 2 connection, which is too slow for smooth video. Try a USB 3 port or cable.";
 const DOWNLOADING: &str = "Downloading the camera firmware…";
 const RETURNING: &str = "Returning the camera to its factory mode…";
 
@@ -371,19 +414,27 @@ enum Ended {
     Locked,
     /// The window let go of the camera.
     Closed,
+    /// The firmware has to start again with these settings.
+    Restart(Settings),
 }
 
 fn work(commands: &Receiver<Command>, shared: &Mutex<Shared>, cancel: &gio::Cancellable) {
     loop {
         // A factory camera needs nothing from us until it is unlocked.
-        let (settings, download) = match commands.recv() {
+        let (mut settings, download) = match commands.recv() {
             Ok(Command::Unlock { settings, download }) => (settings, download),
             Ok(_) => continue,
             Err(_) => return,
         };
-        lock(shared).state = State::Busy(STARTING);
-        let image = firmware_image(shared, download, cancel);
-        let ended = image.and_then(|image| unlocked(commands, shared, settings, &image));
+        let ended = loop {
+            lock(shared).state = State::Busy(STARTING);
+            let image = firmware_image(shared, download, cancel, settings.size());
+            match image.and_then(|image| unlocked(commands, shared, settings, &image)) {
+                // Handed back already; load it again the new way.
+                Ok(Ended::Restart(changed)) if !cancel.is_cancelled() => settings = changed,
+                ended => break ended,
+            }
+        };
 
         // However it ended, the firmware must not be left running.
         if matches!(ended, Ok(Ended::Closed)) || cancel.is_cancelled() {
@@ -396,7 +447,7 @@ fn work(commands: &Receiver<Command>, shared: &Mutex<Shared>, cancel: &gio::Canc
         let mut restored = opal::restore_factory();
         if restored == Err(NotRestored::Restarting) {
             // It was handed back badly at some point; do it over.
-            if let Ok(image) = firmware_image(shared, false, cancel) {
+            if let Ok(image) = firmware_image(shared, false, cancel, Settings::default().size()) {
                 lock(shared).state = State::Busy(RETURNING);
                 restored = opal::repair(&image);
             }
@@ -413,9 +464,14 @@ fn work(commands: &Receiver<Command>, shared: &Mutex<Shared>, cancel: &gio::Canc
     }
 }
 
-/// The image to boot the camera with, fetching the firmware first if it is
-/// missing and the user agreed to that.
-fn firmware_image(shared: &Mutex<Shared>, download: bool, cancel: &gio::Cancellable) -> io::Result<Vec<u8>> {
+/// The image to boot the camera with, set up to put out video of `size`,
+/// fetching the firmware first if it is missing and the user agreed to that.
+fn firmware_image(
+    shared: &Mutex<Shared>,
+    download: bool,
+    cancel: &gio::Cancellable,
+    size: (u16, u16),
+) -> io::Result<Vec<u8>> {
     let path = firmware::path().ok_or_else(|| io::Error::other("no home directory to keep firmware in"))?;
     let mut loaded = firmware::load(&path);
     let unusable = |error: &io::Error| matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData);
@@ -433,7 +489,7 @@ fn firmware_image(shared: &Mutex<Shared>, download: bool, cancel: &gio::Cancella
         io::ErrorKind::InvalidData => io::Error::other("the firmware file is not the build this app supports"),
         _ => error,
     })?;
-    depthai::patch_frame_sizes(&mut firmware);
+    depthai::patch_frame_sizes(&mut firmware, size);
     Ok(depthai::boot_image(&firmware))
 }
 
@@ -449,7 +505,13 @@ fn unlocked(
         _ => error,
     })?;
     let mut session = Session::start(&device, &settings)?;
-    lock(shared).state = State::Unlocked;
+    {
+        let mut shared = lock(shared);
+        shared.state = State::Unlocked;
+        if device.speed < USB3 {
+            shared.error = Some(SLOW_LINK.into());
+        }
+    }
     let ended = attend(commands, &mut session);
     // Whether it was asked to stop or lost the camera, hand it back the
     // way that leaves its factory app working.
@@ -467,6 +529,7 @@ fn attend(commands: &Receiver<Command>, session: &mut Session) -> io::Result<End
         loop {
             match commands.try_recv() {
                 Ok(Command::Set(settings)) => newest = Some(settings),
+                Ok(Command::Restart(settings)) => return Ok(Ended::Restart(settings)),
                 Ok(Command::Lock) => return Ok(Ended::Locked),
                 Ok(Command::Unlock { .. }) => {}
                 Err(TryRecvError::Empty) => break,
@@ -743,6 +806,86 @@ mod tests {
         camera.set(uvc::EXPOSURE_MODE, uvc::EXPOSURE_AUTOMATIC).unwrap();
         assert!(!enabled(&mut camera, "Gain"));
 
+        drop(camera);
+        finish(start);
+    }
+
+    /// No camera needed, and none is disturbed if one is connected.
+    #[test]
+    fn the_output_size_is_only_offered_once_unlocked_and_only_real_sizes_are_kept() {
+        let mut camera = C1Camera::open().unwrap();
+        camera.settings_path = None;
+        camera.settings = Settings::default();
+        assert!(!shown(&mut camera, RESOLUTION) && shown(&mut camera, UNLOCK));
+        // Chosen before unlocking, it is remembered for when it matters.
+        camera.set(RESOLUTION, 2160).unwrap();
+        assert_eq!((camera.settings.size(), camera.status()), ((3840, 2160), None));
+        for nonsense in [0, 1081, -720, 70_000] {
+            assert!(camera.set(RESOLUTION, nonsense).is_err(), "{nonsense}");
+        }
+        assert_eq!(camera.settings.resolution, 2160);
+    }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture changes_output_size`.
+    ///
+    /// Unlocks at the default size, switches to 4K and to 720p from the
+    /// dropdown, and checks the camera offers exactly the chosen size each
+    /// time. Also starts straight into a saved 4K choice. About 70 seconds.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn changes_output_size() {
+        let start = Instant::now();
+        let at = || start.elapsed().as_secs_f32();
+        let offered = |camera: &mut C1Camera| -> Vec<(u32, u32)> {
+            let modes = crate::preview::modes(camera.video_device().unwrap());
+            modes.iter().map(|mode| (mode.width, mode.height)).collect()
+        };
+        let mut camera = open();
+        unlock(&mut camera);
+        assert_eq!(offered(&mut camera), [(1920, 1080)]);
+        let choice = value(&mut camera, RESOLUTION);
+        assert_eq!((choice.value, choice.default, choice.enabled), (1080, 1080, true));
+        eprintln!(
+            "+{:.2} s: unlocked at {:?}; choices {:?}",
+            at(),
+            offered(&mut camera),
+            choice.kind
+        );
+
+        for (height, size) in [(2160, (3840, 2160)), (720, (1280, 720))] {
+            let began = Instant::now();
+            camera.set(RESOLUTION, height).unwrap();
+            assert!(camera.poll());
+            assert!(camera.status().is_some() && camera.video_device().is_none());
+            wait(&mut camera, 30, |camera| {
+                camera.status().is_none() && camera.video_device().is_some()
+            });
+            eprintln!(
+                "+{:.2} s: {height} took {:.1} s; offers {:?}",
+                at(),
+                began.elapsed().as_secs_f32(),
+                offered(&mut camera)
+            );
+            assert_eq!(offered(&mut camera), [size]);
+            assert_eq!(value(&mut camera, RESOLUTION).value, height);
+            assert!(value(&mut camera, AUTO_FOCUS).enabled);
+        }
+        // Choosing what it already has does nothing.
+        camera.set(RESOLUTION, 720).unwrap();
+        assert!(!camera.poll() && camera.status().is_none());
+        drop(camera);
+        finish(start);
+
+        let mut camera = open();
+        camera.settings.resolution = 2160;
+        unlock(&mut camera);
+        eprintln!(
+            "+{:.2} s: started with 4K saved; offers {:?}",
+            at(),
+            offered(&mut camera)
+        );
+        assert_eq!(offered(&mut camera), [(3840, 2160)]);
         drop(camera);
         finish(start);
     }
