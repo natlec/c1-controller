@@ -48,7 +48,7 @@ impl Matrix {
     }
 
     #[inline]
-    fn rgb(&self, y: u8, u: u8, v: u8, out: &mut [u8]) {
+    fn rgb(&self, y: u8, u: u8, v: u8, out: &mut [u8; 3]) {
         let y = (i32::from(y) - self.y_offset) * self.y_scale + (1 << (SHIFT - 1));
         let u = i32::from(u) - 128;
         let v = i32::from(v) - 128;
@@ -81,7 +81,7 @@ pub fn nv12(src: &[u8], width: usize, height: usize, stride: usize, step: usize,
         let sy = oy * step;
         let y_row = &luma[sy * stride..][..width];
         let c_row = &chroma[(sy / 2) * stride..][..width];
-        for (ox, px) in row.chunks_exact_mut(3).enumerate() {
+        for (ox, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let sx = ox * step;
             let c = sx & !1;
             m.rgb(y_row[sx], c_row[c], c_row[c + 1], px);
@@ -105,7 +105,7 @@ pub fn yuyv(src: &[u8], width: usize, height: usize, stride: usize, step: usize,
     let mut data = vec![0; ow * oh * 3];
     for (oy, row) in data.chunks_exact_mut(ow * 3).enumerate() {
         let line = &src[oy * step * stride..][..width * 2];
-        for (ox, px) in row.chunks_exact_mut(3).enumerate() {
+        for (ox, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let sx = ox * step;
             let pair = (sx & !1) * 2;
             m.rgb(line[sx * 2], line[pair + 1], line[pair + 3], px);

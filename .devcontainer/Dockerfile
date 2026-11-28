@@ -3,4 +3,5 @@ FROM registry.fedoraproject.org/fedora:45
 RUN dnf -y install --setopt=install_weak_deps=False \
         cargo rust clippy rustfmt gcc git-core \
         gtk4-devel libadwaita-devel \
+        libglvnd-gles \
     && dnf clean all
