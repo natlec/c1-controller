@@ -13,6 +13,9 @@ finish-args:
   # Only used to download the camera's firmware from Luxonis, once, after
   # the user agrees to it.
   - --share=network
+  # To offer the status icon. Without a name of its own on the bus, which
+  # the app does without when sandboxed, this is all the icon needs.
+  - --talk-name=org.kde.StatusNotifierWatcher
   # Webcam nodes (/dev/video*). Flatpak has no narrower permission that
   # still allows changing camera controls.
   - --device=all

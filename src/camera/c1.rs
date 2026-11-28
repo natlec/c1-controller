@@ -889,4 +889,57 @@ mod tests {
         drop(camera);
         finish(start);
     }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture killed_app`.
+    ///
+    /// An app that is killed while unlocked leaves the firmware running
+    /// with nobody attending to it. Starting up on that must unlock the
+    /// camera as usual, and leave its factory app working afterwards. (The
+    /// other thing a kill can lead to, a factory app that keeps restarting,
+    /// is covered in `opal`.) About 40 seconds.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn starting_up_takes_over_firmware_a_killed_app_left_running() {
+        let start = Instant::now();
+        let at = || start.elapsed().as_secs_f32();
+        let path = firmware::path().expect("no home directory");
+        let mut image = firmware::load(&path).expect("firmware file missing or not the pinned build");
+        depthai::patch_frame_sizes(&mut image, (1920, 1080));
+        opal::restore_factory().expect("the camera is not settled in its factory mode");
+        let device = opal::load_firmware(&depthai::boot_image(&image)).expect("the firmware did not load");
+        let mut session = Session::start(&device, &Settings::default()).expect("the pipeline did not start");
+        // Video comes and goes, as it would have in use.
+        let mut stream = None;
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(5) {
+            session.idle(Duration::from_millis(100)).unwrap();
+            let node = uvc::discover()
+                .into_iter()
+                .find(|(name, _)| name.contains(opal::VIDEO_NAME));
+            stream = stream.or_else(|| uvc::Stream::start(&node?.1).ok());
+        }
+        assert!(stream.expect("no video stream").has_frame());
+        session.idle(Duration::from_secs(2)).unwrap();
+        // The kill: nothing is said to the camera.
+        drop(session);
+        assert_eq!(opal::find(), Some((opal::Stage::Firmware, device)));
+        eprintln!("+{:.2} s: left running the firmware, unattended", at());
+
+        let mut camera = C1Camera::open().unwrap();
+        camera.settings_path = None;
+        camera.settings = Settings::default();
+        camera.unlock_at_once();
+        assert!(
+            camera.take_prompt().is_none(),
+            "this test needs the firmware file in place"
+        );
+        wait(&mut camera, 60, |camera| {
+            camera.status().is_none() && camera.video_device().is_some()
+        });
+        assert_eq!(value(&mut camera, UNLOCK).value, 1);
+        eprintln!("+{:.2} s: started up and unlocked", at());
+        drop(camera);
+        finish(start);
+    }
 }

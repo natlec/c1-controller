@@ -3,6 +3,7 @@ mod convert;
 mod firmware;
 mod preview;
 mod settings;
+mod tray;
 mod usbfs;
 mod v4l2;
 mod window;
@@ -15,16 +16,21 @@ fn main() -> glib::ExitCode {
     app.connect_startup(|_| {
         adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
     });
-    app.connect_activate(|app| match app.active_window() {
+    // Starting the app again while it is running in the background brings
+    // its window back.
+    app.connect_activate(|app| match app.windows().first() {
         Some(window) => window.present(),
         None => window::build(app),
     });
-    // Close the window on Ctrl+C or a polite kill, as if the user had, so
-    // that a camera in use is handed back properly.
+    // Quit on Ctrl+C or a polite kill the way the menu does, so that a
+    // camera in use is handed back properly.
     for signal in [libc::SIGINT, libc::SIGTERM] {
         let app = app.clone();
         glib_unix::unix_signal_add_local(signal, move || {
-            app.windows().iter().for_each(|window| window.close());
+            match app.has_action("quit") {
+                true => app.activate_action("quit", None),
+                false => app.quit(),
+            }
             glib::ControlFlow::Continue
         });
     }

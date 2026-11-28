@@ -9,6 +9,9 @@ use gtk::{gdk, gio, glib};
 
 use crate::camera::{self, Camera, CameraInfo, Control, Group, Kind};
 use crate::preview::{self, Event, Mode, Preview};
+use crate::tray::{self, Tray};
+use futures_channel::mpsc;
+use futures_util::StreamExt;
 
 pub const APP_ID: &str = "io.github.natlec.c1-controller";
 
@@ -58,6 +61,12 @@ struct Ui {
     refresh_timer: RefCell<Option<glib::SourceId>>,
     rescan_timer: RefCell<Option<glib::SourceId>>,
     _monitor: RefCell<Option<gio::FileMonitor>>,
+    tray: RefCell<Option<Tray>>,
+    /// Set once the app is leaving, when hiding the window means nothing.
+    quitting: Cell<bool>,
+    /// Whether the user has been told that closing the window keeps the
+    /// app running.
+    told: Cell<bool>,
 }
 
 pub fn build(app: &adw::Application) {
@@ -69,21 +78,32 @@ pub fn build(app: &adw::Application) {
 
     let ui = Ui::new(app);
     Ui::connect(&ui);
-    ui.rescan();
     ui.window.present();
+    ui.rescan();
+    ui.start_tray(app);
 
-    // Keep state alive until window closes
-    let keep = RefCell::new(Some(ui.clone()));
-    ui.window.connect_close_request(move |_| {
-        if let Some(ui) = keep.take() {
-            // Letting go of a camera can take a moment (the C1 is handed
-            // back to its factory mode), so get the window out of the way.
-            ui.window.set_visible(false);
-            ui.preview.take();
-            ui.camera.take();
+    // Closing the window only hides it. Quitting is what lets go of the
+    // camera, and the window's state lives until then.
+    let keep = RefCell::new(Some(ui));
+    let quit = gio::SimpleAction::new("quit", None);
+    quit.connect_activate({
+        let app = app.clone();
+        move |_, _| {
+            if let Some(ui) = keep.take() {
+                // Letting go of a camera can take a moment (the C1 is handed
+                // back to its factory mode), so get the window out of the
+                // way first.
+                ui.quitting.set(true);
+                ui.window.set_visible(false);
+                ui.tray.take();
+                ui.preview.take();
+                ui.camera.take();
+            }
+            app.quit();
         }
-        glib::Propagation::Proceed
     });
+    app.add_action(&quit);
+    app.set_accels_for_action("app.quit", &["<Control>q"]);
 }
 
 /// Stop a slider reacting to the scroll wheel, so that scrolling the page
@@ -108,6 +128,7 @@ impl Ui {
         menu.append(Some("_Reset to Defaults"), Some("win.reset"));
         menu.append(Some("Re_scan Cameras"), Some("win.rescan"));
         menu.append(Some("_About C1 Controller"), Some("win.about"));
+        menu.append(Some("_Quit"), Some("app.quit"));
         let menu_button = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
             .menu_model(&menu)
@@ -183,6 +204,7 @@ impl Ui {
             .default_height(840)
             .width_request(340)
             .height_request(420)
+            .hide_on_close(true)
             .content(&toolbar)
             .build();
 
@@ -208,6 +230,9 @@ impl Ui {
             refresh_timer: RefCell::default(),
             rescan_timer: RefCell::default(),
             _monitor: RefCell::default(),
+            tray: RefCell::default(),
+            quitting: Cell::new(false),
+            told: Cell::new(false),
         })
     }
 
@@ -246,6 +271,8 @@ impl Ui {
         ui.mode_row.connect_selected_notify(move |_| run());
         let run = with(ui, |ui| ui.restart_preview());
         ui.preview_row.connect_active_notify(move |_| run());
+        let run = with(ui, |ui| ui.visibility_changed());
+        ui.window.connect_visible_notify(move |_| run());
 
         // Notice the camera being plugged in, unplugged, or rebooting.
         let monitor = gio::File::for_path("/dev")
@@ -274,6 +301,44 @@ impl Ui {
             }
             None => glib::ControlFlow::Break,
         });
+    }
+
+    /// Offer the status icon, and do what the user asks through it.
+    fn start_tray(self: &Rc<Self>, app: &adw::Application) {
+        let (sender, mut events) = mpsc::unbounded();
+        self.tray.replace(tray::start(sender));
+        let weak = Rc::downgrade(self);
+        let app = app.clone();
+        glib::spawn_future_local(async move {
+            while let Some(event) = events.next().await {
+                let Some(ui) = weak.upgrade() else { break };
+                match event {
+                    tray::Event::Toggle if ui.window.is_visible() => ui.window.set_visible(false),
+                    tray::Event::Toggle => ui.window.present(),
+                    tray::Event::Quit => app.activate_action("quit", None),
+                }
+            }
+        });
+    }
+
+    /// The window was shown or hidden. A hidden window has no use for the
+    /// preview, and leaving it running would keep other apps off the camera.
+    fn visibility_changed(self: &Rc<Self>) {
+        if self.window.is_visible() {
+            return self.restart_preview();
+        }
+        self.preview.take();
+        if self.quitting.get() || self.told.replace(true) {
+            return;
+        }
+        if let Some(app) = self.window.application() {
+            let note = gio::Notification::new("C1 Controller is still running");
+            note.set_body(Some(
+                "The camera stays as you set it. Open the app again to see its window, \
+                 or choose Quit from its menu to hand the camera back.",
+            ));
+            app.send_notification(Some("background"), &note);
+        }
     }
 
     fn toast(&self, text: &str) {
@@ -672,6 +737,9 @@ impl Ui {
     fn restart_preview(self: &Rc<Self>) {
         // Dropping the old preview releases the camera before it is reopened.
         self.preview.take();
+        if !self.window.is_visible() {
+            return;
+        }
 
         if !self.preview_row.is_active() {
             return self.show_message("Preview is off");

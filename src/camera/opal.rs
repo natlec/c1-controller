@@ -958,19 +958,10 @@ mod tests {
         finish(start);
     }
 
-    /// Needs a camera and the firmware file:
-    /// `cargo test -- --ignored --nocapture restarted_idle`.
-    ///
-    /// Records the fault `hand_back` exists to avoid, then mends it. Video
-    /// is streamed and stopped, and the firmware then restarted the plain
-    /// way; the factory app is expected not to stay up. `repair` must then
-    /// bring it back. If this test fails at the end, unplug the camera.
-    /// Takes about two minutes.
-    #[test]
-    #[ignore = "deliberately puts a connected Opal C1 into a restart loop"]
-    fn firmware_restarted_after_video_stops_breaks_the_factory_app_until_repaired() {
-        let start = Instant::now();
-        let at = || start.elapsed().as_secs_f32();
+    /// Put the camera into the state `hand_back` exists to avoid: stream
+    /// video, stop it, and restart the firmware the plain way. Returns the
+    /// boot image, and what became of the factory app.
+    fn break_factory_app(start: Instant) -> (Vec<u8>, Result<Device, NotRestored>) {
         let path = crate::firmware::path().expect("no home directory");
         let mut firmware = crate::firmware::load(&path).expect("firmware file missing or not the pinned build");
         depthai::patch_frame_sizes(&mut firmware, (1920, 1080));
@@ -986,11 +977,72 @@ mod tests {
         reboot_to_bootloader(&running).unwrap();
         let _ = worker.thread.join();
         let broken = restore_factory();
-        eprintln!("+{:.2} s: after a plain restart with video stopped: {broken:x?}", at());
+        eprintln!(
+            "+{:.2} s: after a plain restart with video stopped: {broken:x?}",
+            start.elapsed().as_secs_f32()
+        );
+        (image, broken)
+    }
 
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture until_repaired`.
+    ///
+    /// Records the fault, then mends it: after a plain restart with video
+    /// stopped the factory app is expected not to stay up, and `repair`
+    /// must bring it back. If this test fails at the end, unplug the
+    /// camera. Takes about two minutes.
+    #[test]
+    #[ignore = "deliberately puts a connected Opal C1 into a restart loop"]
+    fn firmware_restarted_after_video_stops_breaks_the_factory_app_until_repaired() {
+        let start = Instant::now();
+        let (image, broken) = break_factory_app(start);
         let repaired = repair(&image);
-        eprintln!("+{:.2} s: after repair: {repaired:x?}", at());
+        eprintln!("+{:.2} s: after repair: {repaired:x?}", start.elapsed().as_secs_f32());
         repaired.expect("the camera was not mended; unplug it and plug it back in");
+        assert_eq!(
+            broken,
+            Err(NotRestored::Restarting),
+            "this camera does not have the fault"
+        );
+    }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture starting_the_app_mends`.
+    ///
+    /// The same fault, met by the app starting up instead of by `repair`:
+    /// it must unlock a camera whose factory app keeps restarting, and
+    /// leave the factory app working when it closes. This is what puts
+    /// right a camera left behind by an app that was killed. If this test
+    /// fails at the end, unplug the camera. Takes about two minutes.
+    #[test]
+    #[ignore = "deliberately puts a connected Opal C1 into a restart loop"]
+    fn starting_the_app_mends_a_factory_app_that_keeps_restarting() {
+        use crate::camera::Camera;
+        let start = Instant::now();
+        let at = || start.elapsed().as_secs_f32();
+        let (_, broken) = break_factory_app(start);
+
+        let mut camera = crate::camera::c1::C1Camera::open().unwrap();
+        camera.unlock_at_once();
+        assert!(
+            camera.take_prompt().is_none(),
+            "this test needs the firmware file in place"
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while camera.status().is_some() || camera.video_device().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the app did not get the camera unlocked: {:?}",
+                camera.status()
+            );
+            assert_eq!(camera.take_error(), None);
+            camera.poll();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        eprintln!("+{:.2} s: the app started up and unlocked it", at());
+        std::thread::sleep(Duration::from_secs(2));
+        drop(camera);
+        finish(start);
         assert_eq!(
             broken,
             Err(NotRestored::Restarting),

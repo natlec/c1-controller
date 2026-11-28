@@ -27,8 +27,21 @@ camera. The **Unlock Focus and White Balance** switch turns that off and on.
 | Preview | Frames above 1080p are shown at half size | The same |
 
 Unlocking takes about three seconds, during which the camera restarts and
-other apps lose its picture. Locking again takes about seventeen. Closing the
-app, or stopping it with Ctrl+C, hands the camera back to its factory mode.
+other apps lose its picture. Locking again takes about seventeen.
+
+Closing the window keeps the app running in the background, with the camera
+as you set it. Opening the app again brings the window back. **Quit** in the
+menu (Ctrl+Q), or stopping it with Ctrl+C, hands the camera back to its
+factory mode. If the app is killed instead, the camera is left running the
+unlocked firmware; the next start takes it over and puts things right.
+
+On desktops with a status area the app also shows an icon there, which
+shows and hides the window and offers Quit. GNOME Shell has no status area
+of its own: the icon appears only with an extension such as
+[AppIndicator and KStatusNotifierItem Support](https://extensions.gnome.org/extension/615/appindicator-support/).
+On GNOME the Flatpak is also listed under Background Apps in Quick Settings
+while its window is closed. The close button there kills the app without
+warning, so prefer Quit.
 Changing **Output Resolution** restarts the firmware, which takes about
 four seconds. Focus, white balance and output size choices are saved in
 `~/.config/c1-controller/settings`.
@@ -94,7 +107,9 @@ demo camera mimics a stock Opal C1.
 The Flatpak has display access and `--device=all`, which it needs to open
 `/dev/video*` and, for unlocking, the camera's node under `/dev/bus/usb`. It
 has network access, which it uses only for the firmware download described
-above, and no home directory access or D-Bus services.
+above, and no home directory access. On the session bus it may talk to
+`org.kde.StatusNotifierWatcher`, to offer its status icon, and nothing else
+beyond what every Flatpak gets.
 
 Outside the devcontainer, unlocking also needs permission to open the
 camera's USB node, which a udev rule on the host grants:
@@ -119,6 +134,7 @@ SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="03e7", ATTR{idPro
 | `src/camera/demo.rs` | Pretend camera for UI work. |
 | `src/preview.rs`, `src/convert.rs` | Capture thread and NV12/YUYV to RGB conversion. |
 | `src/window.rs` | The window. It knows only the `Camera` trait. |
+| `src/tray.rs` | The status icon. |
 
 ## Backend
 
