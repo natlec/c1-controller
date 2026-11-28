@@ -42,6 +42,55 @@ pub fn discover() -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+/// A video stream that is started and left running, with its frames
+/// discarded. For when the camera has to be streaming, not for showing
+/// anything. Dropping it stops the stream.
+pub struct Stream {
+    file: File,
+    _buffers: Vec<v4l2::Mapping>,
+}
+
+impl Stream {
+    /// Start 1080p NV12, or the nearest the camera offers. `EBUSY` means
+    /// another application is already streaming.
+    pub fn start(path: &Path) -> io::Result<Self> {
+        let file = v4l2::open(path)?;
+        let fd = file.as_raw_fd();
+        let mut pix = v4l2::PixFormat::zeroed();
+        (pix.width, pix.height, pix.pixelformat) = (1920, 1080, v4l2::PIX_FMT_NV12);
+        v4l2::ioctl(fd, &v4l2::S_FMT, &mut v4l2::Format::capture(pix))?;
+
+        let mut request = v4l2::RequestBuffers::zeroed();
+        (request.count, request.type_, request.memory) = (2, v4l2::BUF_TYPE_VIDEO_CAPTURE, v4l2::MEMORY_MMAP);
+        v4l2::ioctl(fd, &v4l2::REQBUFS, &mut request)?;
+        let mut buffers = Vec::new();
+        for index in 0..request.count {
+            let mut buffer = v4l2::Buffer::mmap_capture(index);
+            v4l2::ioctl(fd, &v4l2::QUERYBUF, &mut buffer)?;
+            buffers.push(v4l2::Mapping::new(&file, buffer.offset(), buffer.length as usize)?);
+            v4l2::ioctl(fd, &v4l2::QBUF, &mut buffer)?;
+        }
+        let mut stream = v4l2::BUF_TYPE_VIDEO_CAPTURE as i32;
+        v4l2::ioctl(fd, &v4l2::STREAMON, &mut stream)?;
+        Ok(Self {
+            file,
+            _buffers: buffers,
+        })
+    }
+
+    /// Whether the camera has delivered a frame yet.
+    pub fn has_frame(&self) -> bool {
+        v4l2::wait_readable(self.file.as_raw_fd(), 0).unwrap_or(false)
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let mut stream = v4l2::BUF_TYPE_VIDEO_CAPTURE as i32;
+        let _ = v4l2::ioctl(self.file.as_raw_fd(), &v4l2::STREAMOFF, &mut stream);
+    }
+}
+
 pub struct UvcCamera {
     file: File,
     path: PathBuf,

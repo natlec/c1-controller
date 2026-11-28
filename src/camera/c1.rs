@@ -15,11 +15,11 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use super::opal::{self, Session, Stage};
+use super::opal::{self, NotRestored, Session};
 use super::uvc::{self, UvcCamera};
-use super::{Camera, Control, Group, Kind, Prompt, control, depthai, pipeline};
+use super::{Camera, Control, Group, Kind, Prompt, depthai};
 use crate::firmware;
 use crate::settings::{Settings, WHITE_BALANCE_MAX, WHITE_BALANCE_MIN};
 use gtk::gio;
@@ -65,8 +65,7 @@ enum Command {
         /// Whether the user agreed to fetch the firmware if it is missing.
         download: bool,
     },
-    Focus(Settings),
-    WhiteBalance(Settings),
+    Set(Settings),
     Lock,
 }
 
@@ -250,7 +249,7 @@ impl Camera for C1Camera {
                     _ => self.settings.lens_position = u8::try_from(value).map_err(out_of_range)?,
                 }
                 self.save();
-                self.send(Command::Focus(self.settings))
+                self.send(Command::Set(self.settings))
             }
             AUTO_WHITE_BALANCE | WHITE_BALANCE => {
                 match id {
@@ -258,7 +257,7 @@ impl Camera for C1Camera {
                     _ => self.settings.white_balance = u16::try_from(value).map_err(out_of_range)?,
                 }
                 self.save();
-                self.send(Command::WhiteBalance(self.settings))
+                self.send(Command::Set(self.settings))
             }
             _ => match &mut self.uvc {
                 Some(uvc) => uvc.set(id, value),
@@ -280,7 +279,9 @@ impl Camera for C1Camera {
             self.node = None;
         } else if self.uvc.is_none() {
             // The video node appears a moment after the camera does.
-            let node = uvc::discover().into_iter().find(|(name, _)| name.contains(NAME));
+            let node = uvc::discover()
+                .into_iter()
+                .find(|(name, _)| name.contains(opal::VIDEO_NAME));
             if let Some((uvc, path)) = node.and_then(|(_, path)| Some((UvcCamera::open(&path).ok()?, path))) {
                 self.uvc = Some(uvc);
                 self.node = Some(path);
@@ -365,19 +366,28 @@ fn work(commands: &Receiver<Command>, shared: &Mutex<Shared>, cancel: &gio::Canc
 
         // However it ended, the firmware must not be left running.
         if matches!(ended, Ok(Ended::Closed)) || cancel.is_cancelled() {
-            restore(false);
+            opal::leave_firmware();
             return;
         }
         lock(shared).state = State::Busy(RETURNING);
-        let restored = restore(true);
+        // Waits until the factory app has stayed up for a few seconds, so
+        // the switch cannot be flipped again while it is still starting.
+        let mut restored = opal::restore_factory();
+        if restored == Err(NotRestored::Restarting) {
+            // It was handed back badly at some point; do it over.
+            if let Ok(image) = firmware_image(shared, false, cancel) {
+                lock(shared).state = State::Busy(RETURNING);
+                restored = opal::repair(&image);
+            }
+        }
         let mut shared = lock(shared);
         shared.state = State::Factory;
-        shared.error = match ended {
-            Err(error) => Some(format!("Couldn't unlock the camera: {error}")),
-            Ok(_) if !restored => {
-                Some("The camera didn't return to its factory mode. Unplug it and plug it back in.".into())
-            }
-            Ok(_) => None,
+        let replug = "Unplug it and plug it back in.";
+        shared.error = match (ended, restored) {
+            (_, Err(NotRestored::Restarting)) => Some(format!("The camera keeps restarting. {replug}")),
+            (_, Err(_)) => Some(format!("The camera didn't return to its factory mode. {replug}")),
+            (Err(error), Ok(_)) => Some(format!("Couldn't unlock the camera: {error}")),
+            (Ok(_), Ok(_)) => None,
         };
     }
 }
@@ -417,57 +427,41 @@ fn unlocked(
         io::ErrorKind::PermissionDenied => io::Error::other("no permission to use its USB channel"),
         _ => error,
     })?;
-    let mut session = Session::start(&device, &pipeline::Camera::opal(control::initial(&settings)))?;
+    let mut session = Session::start(&device, &settings)?;
     lock(shared).state = State::Unlocked;
+    let ended = attend(commands, &mut session);
+    // Whether it was asked to stop or lost the camera, hand it back the
+    // way that leaves its factory app working.
+    opal::hand_back(&device, Some(&mut session));
+    ended
+}
 
+/// Keep a session going, passing on changes, until told to stop.
+fn attend(commands: &Receiver<Command>, session: &mut Session) -> io::Result<Ended> {
     loop {
         session.idle(Duration::from_millis(50))?;
         while session.take_log().is_some() {}
         // A dragged slider sends many values; only the newest matters.
-        let (mut focus, mut white_balance) = (None, None);
+        let mut newest = None;
         loop {
             match commands.try_recv() {
-                Ok(Command::Focus(settings)) => focus = Some(control::focus(&settings)),
-                Ok(Command::WhiteBalance(settings)) => white_balance = Some(control::white_balance(&settings)),
+                Ok(Command::Set(settings)) => newest = Some(settings),
                 Ok(Command::Lock) => return Ok(Ended::Locked),
                 Ok(Command::Unlock { .. }) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(Ended::Closed),
             }
         }
-        for message in [focus, white_balance].into_iter().flatten() {
-            session.control(&message)?;
+        if let Some(settings) = newest {
+            session.set(&settings)?;
         }
-    }
-}
-
-/// Send a camera that is running the firmware back to its factory app.
-/// With `wait`, see it arrive: that takes about 13 seconds, most of them the
-/// bootloader waiting for a host. Returns whether it is known to be back.
-fn restore(wait: bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut asked = None;
-    loop {
-        match opal::find() {
-            Some((Stage::Factory, _)) => return true,
-            // Only a new image or a replug gets it out of the boot ROM.
-            Some((Stage::BootRom, _)) => return false,
-            Some((Stage::Firmware, device)) if asked.as_ref() != Some(&device) => {
-                let _ = opal::reboot_to_bootloader(&device);
-                asked = Some(device);
-            }
-            _ => {}
-        }
-        if !wait || Instant::now() > deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn value(camera: &mut C1Camera, id: u32) -> Control {
         let controls = camera.controls().unwrap();
@@ -485,51 +479,66 @@ mod tests {
         }
     }
 
+    /// A camera opened the way the window opens it, on a C1 that is settled
+    /// in its factory mode, without touching the user's saved settings.
+    fn open() -> C1Camera {
+        opal::restore_factory().expect("the camera is not settled in its factory mode");
+        let mut camera = C1Camera::open().unwrap();
+        camera.settings_path = None;
+        camera.settings = Settings::default();
+        wait(&mut camera, 5, |camera| camera.video_device().is_some());
+        camera
+    }
+
+    /// Flip the switch on and wait until focus and white balance work.
+    fn unlock(camera: &mut C1Camera) {
+        camera.set(UNLOCK, 1).unwrap();
+        // With no firmware file (an empty `XDG_DATA_HOME`, say) the camera
+        // asks first, and nothing happens until the answer.
+        if let Some(prompt) = camera.take_prompt() {
+            eprintln!("  asked: {} / {}", prompt.heading, prompt.body.replace('\n', " "));
+            assert!(!camera.poll() && camera.status().is_none() && camera.video_device().is_some());
+            camera.set(prompt.id, prompt.value).unwrap();
+        }
+        assert!(camera.poll());
+        assert!(camera.status().is_some() && camera.video_device().is_none());
+        wait(camera, 60, |camera| {
+            camera.status().is_none() && camera.video_device().is_some()
+        });
+        assert_eq!(value(camera, UNLOCK).value, 1);
+        assert!(value(camera, AUTO_FOCUS).enabled);
+    }
+
+    /// The end of every hardware test: the camera must be back in its
+    /// factory app and stay there, not merely show up.
+    fn finish(start: Instant) {
+        let restored = opal::restore_factory();
+        eprintln!("+{:.2} s: factory app: {restored:x?}", start.elapsed().as_secs_f32());
+        restored.expect("the camera did not settle in its factory mode; unplug it and plug it back in");
+    }
+
     /// Needs a camera and the firmware file (see `firmware::path`):
     /// `cargo test -- --ignored --nocapture through_the_window`.
     ///
     /// Drives the camera the way the window does: unlock, change settings,
-    /// lock, unlock again and close. Takes about 40 seconds and leaves the
+    /// lock, unlock again and close. Takes about 50 seconds and leaves the
     /// camera in its factory mode.
     #[test]
     #[ignore = "loads firmware into a connected Opal C1"]
     fn unlocks_and_locks_through_the_window_interface() {
         let start = Instant::now();
         let at = || start.elapsed().as_secs_f32();
-        let mut camera = C1Camera::open().unwrap();
-        // Leave the user's saved settings alone.
-        camera.settings_path = None;
-        camera.settings = Settings::default();
-        wait(&mut camera, 5, |camera| camera.video_device().is_some());
+        let mut camera = open();
         let names = |camera: &mut C1Camera| -> Vec<String> {
             let controls = camera.controls().unwrap();
-            controls
-                .iter()
-                .map(|c| format!("{}{}", c.name, if c.enabled { "" } else { " (locked)" }))
-                .collect()
+            let name = |c: &Control| format!("{}{}", c.name, if c.enabled { "" } else { " (locked)" });
+            controls.iter().map(name).collect()
         };
         let listed = names(&mut camera);
         eprintln!("+{:.2} s: factory, video {:?}: {listed:?}", at(), camera.video_device());
         assert!(!value(&mut camera, AUTO_FOCUS).enabled);
 
-        camera.set(UNLOCK, 1).unwrap();
-        // With no firmware file (an empty `XDG_DATA_HOME`, say) the camera
-        // asks first, and nothing happens until the answer.
-        if let Some(prompt) = camera.take_prompt() {
-            eprintln!(
-                "+{:.2} s: asked: {} / {}",
-                at(),
-                prompt.heading,
-                prompt.body.replace('\n', " ")
-            );
-            assert!(!camera.poll() && camera.status().is_none() && camera.video_device().is_some());
-            camera.set(prompt.id, prompt.value).unwrap();
-        }
-        assert!(camera.poll());
-        assert!(camera.status().is_some() && camera.video_device().is_none());
-        wait(&mut camera, 60, |camera| {
-            camera.status().is_none() && camera.video_device().is_some()
-        });
+        unlock(&mut camera);
         let listed = names(&mut camera);
         eprintln!(
             "+{:.2} s: unlocked, video {:?}: {listed:?}",
@@ -541,8 +550,6 @@ mod tests {
             "  modes: {:?}",
             modes.iter().map(crate::preview::Mode::label).collect::<Vec<_>>()
         );
-        assert_eq!(value(&mut camera, UNLOCK).value, 1);
-        assert!(value(&mut camera, AUTO_FOCUS).enabled);
 
         camera.set(AUTO_FOCUS, 0).unwrap();
         for position in [0, 100, 200] {
@@ -563,36 +570,95 @@ mod tests {
         camera.set(UNLOCK, 0).unwrap();
         wait(&mut camera, 5, |camera| camera.status().is_some());
         eprintln!("+{:.2} s: {:?}", at(), camera.status());
-        wait(&mut camera, 30, |camera| {
+        // The switch stays locked until the factory app has settled.
+        assert!(!value(&mut camera, UNLOCK).enabled);
+        wait(&mut camera, 40, |camera| {
             camera.status().is_none() && camera.video_device().is_some()
         });
-        eprintln!(
-            "+{:.2} s: locked again, stage {:?}",
-            at(),
-            opal::find().map(|(stage, _)| stage)
-        );
+        eprintln!("+{:.2} s: locked again", at());
         assert_eq!(value(&mut camera, UNLOCK).value, 0);
-        assert!(!value(&mut camera, AUTO_FOCUS).enabled);
+        assert!(value(&mut camera, UNLOCK).enabled && !value(&mut camera, AUTO_FOCUS).enabled);
 
-        camera.set(UNLOCK, 1).unwrap();
-        wait(&mut camera, 20, |camera| {
-            camera.status().is_none() && camera.video_device().is_some()
-        });
+        unlock(&mut camera);
         eprintln!("+{:.2} s: unlocked again", at());
+        std::thread::sleep(Duration::from_secs(2));
+        drop(camera);
+        eprintln!("+{:.2} s: closed", at());
+        finish(start);
+    }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture closing_at_once`.
+    ///
+    /// Closes the app the instant the camera has unlocked, when the
+    /// firmware's pipeline has only just started. About 25 seconds.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn survives_closing_at_once_after_unlocking() {
+        let start = Instant::now();
+        let mut camera = open();
+        unlock(&mut camera);
         drop(camera);
         eprintln!(
-            "+{:.2} s: closed, stage {:?}",
-            at(),
-            opal::find().map(|(stage, _)| stage)
+            "+{:.2} s: closed straight after unlocking",
+            start.elapsed().as_secs_f32()
         );
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !matches!(opal::find(), Some((Stage::Factory, _))) {
-            assert!(
-                Instant::now() < deadline,
-                "the camera did not return to its factory mode"
-            );
-            std::thread::sleep(Duration::from_millis(100));
+        finish(start);
+    }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture closing_while_starting`.
+    ///
+    /// Closes the app while the camera is between boot stages. The worker
+    /// has to finish loading the firmware before it can hand the camera
+    /// back; stopping half way would strand it in its boot ROM. About 25
+    /// seconds.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn survives_closing_while_starting() {
+        let start = Instant::now();
+        let mut camera = open();
+        camera.set(UNLOCK, 1).unwrap();
+        assert!(
+            camera.take_prompt().is_none(),
+            "this test needs the firmware file in place"
+        );
+        std::thread::sleep(Duration::from_millis(1200));
+        let stage = opal::find().map(|(stage, _)| stage);
+        drop(camera);
+        eprintln!(
+            "+{:.2} s: closed while starting (camera was at {stage:?})",
+            start.elapsed().as_secs_f32()
+        );
+        finish(start);
+    }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture flipping`.
+    ///
+    /// Flips the switch back and forth as fast as the window allows, three
+    /// times, then checks the camera still settles. About 80 seconds.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn survives_flipping_the_switch_repeatedly() {
+        let start = Instant::now();
+        let at = || start.elapsed().as_secs_f32();
+        let mut camera = open();
+        for round in 1..=3 {
+            unlock(&mut camera);
+            camera.set(UNLOCK, 0).unwrap();
+            // Flipping it again while it is busy must do nothing.
+            camera.set(UNLOCK, 1).unwrap();
+            camera.set(UNLOCK, 0).unwrap();
+            wait(&mut camera, 5, |camera| camera.status().is_some());
+            camera.set(UNLOCK, 1).unwrap();
+            wait(&mut camera, 40, |camera| {
+                camera.status().is_none() && camera.video_device().is_some()
+            });
+            assert_eq!(value(&mut camera, UNLOCK).value, 0);
+            eprintln!("+{:.2} s: round {round} locked again", at());
         }
-        eprintln!("+{:.2} s: back in the factory app", at());
+        drop(camera);
+        finish(start);
     }
 }

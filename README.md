@@ -23,7 +23,7 @@ an **Unlock Focus and White Balance** switch.
 | Preview | 720p to 4K; frames above 1080p are shown at half size | 1080p |
 
 Unlocking takes about three seconds, during which the camera restarts and
-other apps lose its picture. Locking again takes about thirteen. Focus and
+other apps lose its picture. Locking again takes about seventeen. Focus and
 white balance choices are saved in `~/.config/c1-controller/settings`.
 
 The first time it is unlocked, the app asks before downloading the firmware

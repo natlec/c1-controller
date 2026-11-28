@@ -4,12 +4,14 @@
 //! The camera is an Intel Movidius Myriad X. It appears under a different
 //! product ID at each stage, and with a new device number each time.
 
+use std::collections::VecDeque;
 use std::io;
 use std::time::{Duration, Instant};
 
-use super::pipeline;
 use super::rpc::{self, Value};
 use super::xlink::Link;
+use super::{control, pipeline, uvc};
+use crate::settings::Settings;
 use crate::usbfs::{self, Device};
 
 const VENDOR: u16 = 0x03e7;
@@ -151,26 +153,49 @@ pub fn load_firmware(image: &[u8]) -> io::Result<Device> {
     }
 }
 
+/// What the firmware prints when an application starts reading video.
+const STREAM_STARTED: &str = "UvcDevice_Start";
+/// How long after that the settings are sent again. Twice, because the
+/// sensor takes a moment to start and ignores commands until it has.
+const RESEND_AFTER: [Duration; 2] = [Duration::from_millis(800), Duration::from_millis(2500)];
+/// How long the factory app must stay on the bus before it counts as back.
+const SETTLED: Duration = Duration::from_secs(3);
+/// Lines of the firmware's log kept before the oldest is dropped.
+const MAX_LOG: usize = 64;
+
 /// The camera running a pipeline on the DepthAI firmware.
 pub struct Session {
     link: Link,
     rpc: u32,
     control: u32,
+    /// What the camera has been asked for.
+    settings: Settings,
+    resend: Resend,
+    log: VecDeque<String>,
 }
 
 impl Session {
-    /// Connect to freshly loaded firmware and start the webcam pipeline.
-    /// Takes about half a second. The camera streams until the session is
-    /// dropped or [`Session::idle`] stops being called.
-    pub fn start(firmware: &Device, camera: &pipeline::Camera) -> io::Result<Self> {
+    /// Connect to freshly loaded firmware and start the webcam pipeline
+    /// with these settings. Takes about a third of a second. The camera
+    /// streams until the session is dropped or [`Session::idle`] stops
+    /// being called.
+    pub fn start(firmware: &Device, settings: &Settings) -> io::Result<Self> {
         let pipe = usbfs::open(firmware)?.claim_bulk(0)?;
         let mut link = Link::connect(pipe, Duration::from_secs(3))?;
         link.open_watchdog(128)?;
         let rpc = link.open_stream("__rpc_main", 5 << 20)?;
         let control = link.open_stream("control", 5 << 20)?;
-        let mut session = Self { link, rpc, control };
+        let mut session = Self {
+            link,
+            rpc,
+            control,
+            settings: *settings,
+            resend: Resend::default(),
+            log: VecDeque::new(),
+        };
 
-        session.request(pipeline::schema_request(camera), "setPipelineSchema")?;
+        let camera = pipeline::Camera::opal(control::initial(settings));
+        session.request(pipeline::schema_request(&camera), "setPipelineSchema")?;
         // The reply is `[1, 2, 1, [built, message]]`.
         let built = session.call("buildPipeline", Vec::new())?;
         if built.get(4..6) != Some(&[0x92, 0xc3]) {
@@ -181,7 +206,7 @@ impl Session {
     }
 
     /// Call a firmware function and return its reply, which is msgpack.
-    pub fn call(&mut self, name: &str, arguments: Vec<Value>) -> io::Result<Vec<u8>> {
+    fn call(&mut self, name: &str, arguments: Vec<Value>) -> io::Result<Vec<u8>> {
         self.request(rpc::request(name, arguments), name)
     }
 
@@ -194,23 +219,176 @@ impl Session {
         Ok(reply)
     }
 
-    /// Send a message built by [`control`](super::control). The camera
-    /// acknowledges it either way, but only acts on it while an application
-    /// is reading video.
-    pub fn control(&mut self, message: &[u8]) -> io::Result<()> {
+    /// Change focus and white balance to these settings.
+    ///
+    /// The camera only acts on a command while an application is reading
+    /// video, and drops it otherwise. The session remembers the settings and
+    /// sends them again whenever video starts.
+    pub fn set(&mut self, settings: &Settings) -> io::Result<()> {
+        let old = std::mem::replace(&mut self.settings, *settings);
+        if (old.auto_focus, old.lens_position) != (settings.auto_focus, settings.lens_position) {
+            self.send(&control::focus(settings))?;
+        }
+        if (old.auto_white_balance, old.white_balance) != (settings.auto_white_balance, settings.white_balance) {
+            self.send(&control::white_balance(settings))?;
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, message: &[u8]) -> io::Result<()> {
         self.link.write(self.control, message, Duration::from_secs(2))
     }
 
-    /// Spend `duration` attending to the camera: feeding its watchdog and
-    /// answering its requests. A session should spend all its spare time
-    /// here.
+    /// Spend `duration` attending to the camera: feeding its watchdog,
+    /// answering its requests, and sending the settings again when video
+    /// has started. A session should spend all its spare time here.
     pub fn idle(&mut self, duration: Duration) -> io::Result<()> {
-        self.link.idle(duration)
+        self.link.idle(duration)?;
+        let now = Instant::now();
+        while let Some(line) = self.link.take_log() {
+            if line.contains(STREAM_STARTED) {
+                self.resend.video_started(now);
+            }
+            if self.log.len() == MAX_LOG {
+                self.log.pop_front();
+            }
+            self.log.push_back(line);
+        }
+        while self.resend.due(now) {
+            self.send(&control::all(&self.settings))?;
+        }
+        Ok(())
     }
 
     /// The oldest line of the firmware's log not yet taken.
     pub fn take_log(&mut self) -> Option<String> {
-        self.link.take_log()
+        self.log.pop_front()
+    }
+}
+
+/// When to send the settings again after video has started.
+#[derive(Default)]
+struct Resend([Option<Instant>; 2]);
+
+impl Resend {
+    fn video_started(&mut self, now: Instant) {
+        self.0 = RESEND_AFTER.map(|delay| Some(now + delay));
+    }
+
+    /// Whether a send is due, taking it off the list.
+    fn due(&mut self, now: Instant) -> bool {
+        let due = self.0.iter_mut().find(|time| time.is_some_and(|time| now >= time));
+        due.map(|time| *time = None).is_some()
+    }
+}
+
+/// Why a camera could not be seen back to its factory app.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NotRestored {
+    /// It is in its boot ROM, which only a replug or new firmware ends.
+    BootRom,
+    /// The factory app keeps starting and stopping.
+    Restarting,
+    /// It did not appear in time.
+    Missing,
+}
+
+/// The name the camera's video node goes by in every stage that has one.
+pub const VIDEO_NAME: &str = "Opal C1";
+
+/// Restart a camera that is running the firmware. Left alone it ends up in
+/// its factory app about 13 seconds later.
+///
+/// The restart is made while video is streaming, starting a stream for the
+/// purpose if nobody else has one. On the camera this was developed with
+/// (the IMX582 revision), firmware restarted after video has streamed and
+/// stopped leaves the factory app unable to stay up: it starts, lasts a
+/// second and a half, and restarts, until the camera is unplugged or handed
+/// back properly. Restarting it mid-stream, or before any video has
+/// streamed, does not. `session` is attended to meanwhile, if there still
+/// is one.
+pub fn hand_back(firmware: &Device, mut session: Option<&mut Session>) {
+    let mut attend = |duration| match &mut session {
+        Some(session) => session.idle(duration).is_ok(),
+        None => {
+            std::thread::sleep(duration);
+            true
+        }
+    };
+    let node = uvc::discover().into_iter().find(|(name, _)| name.contains(VIDEO_NAME));
+    // Failing to start one is fine when it is because another application
+    // is streaming already.
+    let stream = node.and_then(|(_, path)| uvc::Stream::start(&path).ok());
+    if let Some(stream) = &stream {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !stream.has_frame() && Instant::now() < deadline && attend(Duration::from_millis(50)) {}
+        // A little longer, so the sensor is well under way.
+        attend(Duration::from_millis(500));
+    }
+    let _ = reboot_to_bootloader(firmware);
+    // Hold the stream until the camera has gone.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while find().is_some_and(|(_, device)| device == *firmware) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Hand back a camera that is running the firmware with no session
+/// attending to it, if there is one.
+pub fn leave_firmware() {
+    if let Some((Stage::Firmware, device)) = find() {
+        hand_back(&device, None);
+    }
+}
+
+/// See the camera back to its factory app and staying there, handing it
+/// back first if it is running the firmware. From the firmware this takes
+/// about 17 seconds, most of them the bootloader waiting for a host.
+pub fn restore_factory() -> Result<Device, NotRestored> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut asked = None;
+    let mut seen: Option<(Device, Instant)> = None;
+    let mut appearances = 0;
+    loop {
+        match find() {
+            Some((Stage::Factory, device)) => match &seen {
+                Some((same, since)) if *same == device => {
+                    if since.elapsed() >= SETTLED {
+                        return Ok(device);
+                    }
+                }
+                // A new device number each time means it restarted.
+                _ if appearances == 3 => return Err(NotRestored::Restarting),
+                _ => {
+                    appearances += 1;
+                    seen = Some((device, Instant::now()));
+                }
+            },
+            Some((Stage::BootRom, _)) => return Err(NotRestored::BootRom),
+            Some((Stage::Firmware, device)) if asked.as_ref() != Some(&device) => {
+                hand_back(&device, None);
+                asked = Some(device);
+            }
+            _ => {}
+        }
+        if Instant::now() > deadline {
+            return Err(NotRestored::Missing);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Mend a camera whose factory app keeps restarting (see [`hand_back`]):
+/// load the firmware in `image` once more and hand it back properly.
+pub fn repair(image: &[u8]) -> Result<Device, NotRestored> {
+    let handed_back = load_firmware(image).and_then(|device| {
+        let mut session = Session::start(&device, &Settings::default())?;
+        hand_back(&device, Some(&mut session));
+        Ok(())
+    });
+    match handed_back {
+        Ok(()) => restore_factory(),
+        Err(_) => Err(NotRestored::Restarting),
     }
 }
 
@@ -227,7 +405,7 @@ fn failure(name: &str, reply: &[u8]) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::camera::{control, depthai, uvc};
+    use crate::camera::{depthai, uvc};
     use crate::v4l2::{self, Pod};
     use std::os::fd::AsRawFd;
     use std::sync::mpsc;
@@ -310,13 +488,20 @@ mod tests {
 
     impl Drop for Restore {
         fn drop(&mut self) {
-            if let Some((Stage::Firmware, device)) = find() {
-                let _ = reboot_to_bootloader(&device);
-            }
+            leave_firmware();
         }
     }
 
-    /// Take a camera in its factory state to running the firmware.
+    /// The end of every hardware test: the camera must be back in its
+    /// factory app and stay there, not merely show up.
+    fn finish(start: Instant) {
+        let restored = restore_factory();
+        eprintln!("+{:.2} s: factory app: {restored:x?}", start.elapsed().as_secs_f32());
+        restored.expect("the camera did not settle in its factory mode; unplug it and plug it back in");
+    }
+
+    /// Take a camera that is settled in its factory mode to running the
+    /// firmware.
     fn boot_firmware(start: Instant) -> Device {
         let at = || start.elapsed().as_secs_f32();
         let path = crate::firmware::path().expect("no home directory");
@@ -324,8 +509,7 @@ mod tests {
         let patched = depthai::patch_frame_sizes(&mut firmware);
         let image = depthai::boot_image(&firmware);
         eprintln!("+{:.2} s: firmware verified, {patched} frame sizes patched", at());
-        let (first, _) = find().expect("no Opal C1 connected");
-        assert_eq!(first, Stage::Factory, "start with the camera in its factory state");
+        restore_factory().expect("the camera is not settled in its factory mode");
         let running = load_firmware(&image).expect("the firmware did not load");
         eprintln!("+{:.2} s: {running:x?}", at());
         running
@@ -460,16 +644,16 @@ mod tests {
     }
 
     /// A session on its own thread, where it can attend to the camera
-    /// without pause, as the application will run it.
+    /// without pause, as the application runs it.
     struct Worker {
-        messages: mpsc::Sender<Vec<u8>>,
+        settings: mpsc::Sender<Settings>,
         log: mpsc::Receiver<String>,
         thread: std::thread::JoinHandle<io::Result<()>>,
     }
 
     impl Worker {
         fn start(mut session: Session) -> Self {
-            let (messages, inbox) = mpsc::channel::<Vec<u8>>();
+            let (settings, inbox) = mpsc::channel();
             let (outbox, log) = mpsc::channel();
             let thread = std::thread::spawn(move || {
                 loop {
@@ -478,46 +662,68 @@ mod tests {
                         let _ = outbox.send(line);
                     }
                     match inbox.try_recv() {
-                        Ok(message) => session.control(&message)?,
+                        Ok(settings) => session.set(&settings)?,
                         Err(mpsc::TryRecvError::Empty) => {}
                         Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                     }
                 }
             });
-            Self { messages, log, thread }
+            Self { settings, log, thread }
+        }
+
+        /// Collect the firmware's log for a while.
+        fn listen(&self, seconds: f32) -> String {
+            let until = Instant::now() + Duration::from_secs_f32(seconds);
+            let mut text = String::new();
+            loop {
+                assert!(!self.thread.is_finished(), "the session ended");
+                text.extend(self.log.try_iter().flat_map(|line| [line, "\n".into()]));
+                if Instant::now() >= until {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if std::env::var_os("C1_FIRMWARE_LOG").is_some() && !text.is_empty() {
+                eprintln!(
+                    "{}",
+                    text.replace("\x1b[0m", "")
+                        .replace("\x1b[91m", "")
+                        .replace("\x1b[32m", "")
+                );
+            }
+            text
         }
 
         fn stop(self) {
-            drop(self.messages);
+            drop(self.settings);
             self.thread.join().unwrap().expect("the session failed");
         }
     }
 
-    /// Read video for a while and return the last frame, with the lens
-    /// positions the firmware logged meanwhile.
-    fn watch(video: &mut Video, worker: Option<&Worker>, seconds: f32) -> (Picture, Vec<u32>) {
+    /// The lens positions in a stretch of the firmware's log.
+    fn lens_positions(log: &str) -> Vec<u32> {
+        let positions = log.split("vcm:").skip(1);
+        positions
+            .filter_map(|rest| rest.split_whitespace().next()?.parse().ok())
+            .collect()
+    }
+
+    /// Read video for a while and return the last frame, with what the
+    /// firmware logged meanwhile.
+    fn watch(video: &mut Video, worker: Option<&Worker>, seconds: f32) -> (Picture, String) {
         let start = Instant::now();
-        let (mut last, mut frames, mut lens) = (None, 0, Vec::new());
+        let (mut last, mut frames, mut log) = (None, 0, String::new());
         while start.elapsed().as_secs_f32() < seconds {
-            for line in worker.iter().flat_map(|worker| worker.log.try_iter()) {
-                if std::env::var_os("C1_FIRMWARE_LOG").is_some() {
-                    let text: String = line.chars().take(700).collect();
-                    eprintln!("    [{:.2}] {text}", start.elapsed().as_secs_f32());
-                }
-                let positions = line.split("vcm:").skip(1);
-                lens.extend(positions.filter_map(|rest| rest.split_whitespace().next()?.parse::<u32>().ok()));
+            if let Some(worker) = worker {
+                log += &worker.listen(0.0);
             }
-            assert!(
-                !worker.is_some_and(|worker| worker.thread.is_finished()),
-                "the session ended"
-            );
             if let Some(picture) = video.frame() {
                 last = Some(picture);
                 frames += 1;
             }
         }
         assert!(frames as f32 > seconds * 20.0, "only {frames} frames in {seconds} s");
-        (last.unwrap(), lens)
+        (last.unwrap(), log)
     }
 
     /// Needs a camera and the firmware file (see `firmware::path`):
@@ -532,7 +738,6 @@ mod tests {
     #[test]
     #[ignore = "loads firmware into a connected Opal C1"]
     fn controls_change_the_picture() {
-        use crate::settings::Settings;
         let start = Instant::now();
         let at = || start.elapsed().as_secs_f32();
 
@@ -545,8 +750,7 @@ mod tests {
         let running = boot_firmware(start);
         let _restore = Restore;
         let automatic = Settings::default();
-        let camera = pipeline::Camera::opal(control::initial(&automatic));
-        let session = Session::start(&running, &camera).expect("the pipeline did not start");
+        let session = Session::start(&running, &automatic).expect("the pipeline did not start");
         let worker = Worker::start(session);
         eprintln!("+{:.2} s: pipeline started", at());
         for _ in 0..20 {
@@ -556,43 +760,38 @@ mod tests {
             std::thread::sleep(Duration::from_millis(250));
         }
         let mut video = Video::open();
-        let mut step = |label: &str, message: Option<Vec<u8>>, seconds: f32| {
-            if let Some(message) = message {
-                worker.messages.send(message).expect("the session ended");
-            }
-            let (picture, lens) = watch(&mut video, Some(&worker), seconds);
+        let mut step = |label: &str, settings: Settings, seconds: f32| {
+            worker.settings.send(settings).expect("the session ended");
+            let (picture, log) = watch(&mut video, Some(&worker), seconds);
+            let lens = lens_positions(&log);
             eprintln!("+{:.2} s: {label}: {}; lens {lens:?}", at(), picture.describe(label));
             (picture, lens)
         };
 
-        step("1-automatic", None, 8.0);
+        step("1-automatic", automatic, 8.0);
 
         let manual_focus = |lens_position| Settings {
             auto_focus: false,
             lens_position,
             ..automatic
         };
-        let (far, far_lens) = step("2-focus-0", Some(control::focus(&manual_focus(0))), 2.0);
-        let (near, near_lens) = step("3-focus-255", Some(control::focus(&manual_focus(255))), 2.0);
-        step("4-focus-130", Some(control::focus(&manual_focus(130))), 2.0);
-        let (_, auto_lens) = step("5-focus-auto", Some(control::focus(&automatic)), 6.0);
+        let (far, far_lens) = step("2-focus-0", manual_focus(0), 2.0);
+        let (near, near_lens) = step("3-focus-255", manual_focus(255), 2.0);
+        step("4-focus-130", manual_focus(130), 2.0);
+        let (_, auto_lens) = step("5-focus-auto", automatic, 6.0);
 
         let manual_white = |white_balance| Settings {
             auto_white_balance: false,
             white_balance,
             ..automatic
         };
-        let (warm, _) = step("6-white-2500", Some(control::white_balance(&manual_white(2500))), 2.0);
-        let (cool, _) = step("7-white-9000", Some(control::white_balance(&manual_white(9000))), 2.0);
-        step("8-white-auto", Some(control::white_balance(&automatic)), 3.0);
+        let (warm, _) = step("6-white-2500", manual_white(2500), 2.0);
+        let (cool, _) = step("7-white-9000", manual_white(9000), 2.0);
+        step("8-white-auto", automatic, 3.0);
 
         drop(video);
         worker.stop();
-        eprintln!("+{:.2} s: reboot request: {:?}", at(), reboot_to_bootloader(&running));
-        match wait_for(Stage::Factory, 45) {
-            Some(factory) => eprintln!("+{:.2} s: back in the factory app: {factory:x?}", at()),
-            None => panic!("still {:?}; unplug the camera to restore it", find()),
-        }
+        finish(start);
 
         assert_eq!(far_lens.last(), Some(&0), "the lens did not go to 0");
         assert_eq!(near_lens.last(), Some(&255), "the lens did not go to 255");
@@ -602,5 +801,178 @@ mod tests {
         let ((warm_blue, warm_red), (cool_blue, cool_red)) = (warm.colour(), cool.colour());
         let shift = (warm_blue - cool_blue).abs() + (warm_red - cool_red).abs();
         assert!(shift > 6.0, "white balance barely changed the colour: {shift:.1}");
+    }
+
+    /// Needs a camera and the firmware file (see `firmware::path`):
+    /// `cargo test -- --ignored --nocapture idle_settings`.
+    ///
+    /// Changes settings while nothing reads video, which the firmware
+    /// ignores, and checks that they take effect once video starts. Takes
+    /// about 35 seconds.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn idle_settings_apply_when_video_starts() {
+        const FOCUS_OFF: &str = "Af mode set succeeded camera_id = 0, mode = 0";
+        const WHITE: &str = "temp_K = 9000";
+        let start = Instant::now();
+        let at = || start.elapsed().as_secs_f32();
+        let running = boot_firmware(start);
+        let _restore = Restore;
+        let worker = Worker::start(Session::start(&running, &Settings::default()).expect("the pipeline did not start"));
+        worker.listen(2.0);
+
+        let manual = Settings {
+            auto_focus: false,
+            lens_position: 200,
+            auto_white_balance: false,
+            white_balance: 9000,
+        };
+        worker.settings.send(manual).unwrap();
+        let idle = worker.listen(3.0);
+        let ignored = idle.contains("Skipping command 26 for Non active camera");
+        eprintln!(
+            "+{:.2} s: set while idle; ignored: {ignored}, applied: {}",
+            at(),
+            idle.contains(FOCUS_OFF)
+        );
+        assert!(!idle.contains(FOCUS_OFF) && !idle.contains(WHITE));
+
+        for round in ["first", "second"] {
+            let mut video = Video::open();
+            let (_, log) = watch(&mut video, Some(&worker), 5.0);
+            let (announced, focus, white) = (
+                log.contains(STREAM_STARTED),
+                log.matches(FOCUS_OFF).count(),
+                log.matches(WHITE).count(),
+            );
+            eprintln!(
+                "+{:.2} s: {round} stream: announced {announced}, focus applied {focus}x, white balance {white}x, lens {:?}",
+                at(),
+                lens_positions(&log)
+            );
+            assert!(
+                announced && focus > 0 && white > 0,
+                "the settings were not applied when video started"
+            );
+            drop(video);
+            worker.listen(2.0);
+        }
+
+        worker.stop();
+        finish(start);
+    }
+
+    #[test]
+    fn settings_are_sent_again_twice_after_video_starts() {
+        let start = Instant::now();
+        let after = |milliseconds| start + Duration::from_millis(milliseconds);
+        let mut resend = Resend::default();
+        assert!(!resend.due(after(10_000)), "nothing is due before video has started");
+
+        resend.video_started(start);
+        assert!(!resend.due(after(799)));
+        assert!(resend.due(after(800)));
+        assert!(!resend.due(after(2499)), "the first is not sent twice");
+        assert!(resend.due(after(2500)));
+        assert!(!resend.due(after(60_000)));
+
+        // Starting again before the second is due starts the count afresh.
+        resend.video_started(start);
+        assert!(resend.due(after(1000)));
+        resend.video_started(after(1000));
+        assert!(!resend.due(after(1700)));
+        assert!(resend.due(after(1800)));
+        // A session that was kept busy catches up with both.
+        assert!(resend.due(after(60_000)));
+        assert!(!resend.due(after(60_000)));
+    }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture every_stage`.
+    ///
+    /// Starts loading firmware with the camera already in its bootloader,
+    /// in its boot ROM, and running firmware that an app left behind. Takes
+    /// about 75 seconds.
+    #[test]
+    #[ignore = "loads firmware into a connected Opal C1"]
+    fn firmware_loads_from_every_stage() {
+        let start = Instant::now();
+        let at = || start.elapsed().as_secs_f32();
+        let path = crate::firmware::path().expect("no home directory");
+        let mut firmware = crate::firmware::load(&path).expect("firmware file missing or not the pinned build");
+        depthai::patch_frame_sizes(&mut firmware);
+        let image = depthai::boot_image(&firmware);
+        let factory = restore_factory().expect("the camera is not settled in its factory mode");
+        let _restore = Restore;
+        let check = |from: &str| {
+            let began = Instant::now();
+            let running = load_firmware(&image).expect("the firmware did not load");
+            let mut session = Session::start(&running, &Settings::default()).expect("the pipeline did not start");
+            session.idle(Duration::from_secs(2)).expect("the session did not last");
+            eprintln!(
+                "+{:.2} s: from {from}: running after {:.2} s",
+                at(),
+                began.elapsed().as_secs_f32()
+            );
+            running
+        };
+
+        reboot_to_bootloader(&factory).unwrap();
+        wait_for(Stage::Bootloader, 6).expect("no bootloader");
+        let running = check("the bootloader");
+
+        // The session above was dropped without a word, as when an app is
+        // killed, and the firmware is still running.
+        assert_eq!(find(), Some((Stage::Firmware, running)));
+        let running = check("firmware left running");
+
+        reboot_to_bootloader(&running).unwrap();
+        let bootloader = wait_for(Stage::Bootloader, 6).expect("no bootloader");
+        while find().is_some_and(|(_, device)| device == bootloader) {
+            let _ = enter_boot_rom(&bootloader);
+        }
+        wait_for(Stage::BootRom, 6).expect("no boot ROM");
+        check("the boot ROM");
+        finish(start);
+    }
+
+    /// Needs a camera and the firmware file:
+    /// `cargo test -- --ignored --nocapture restarted_idle`.
+    ///
+    /// Records the fault `hand_back` exists to avoid, then mends it. Video
+    /// is streamed and stopped, and the firmware then restarted the plain
+    /// way; the factory app is expected not to stay up. `repair` must then
+    /// bring it back. If this test fails at the end, unplug the camera.
+    /// Takes about two minutes.
+    #[test]
+    #[ignore = "deliberately puts a connected Opal C1 into a restart loop"]
+    fn firmware_restarted_after_video_stops_breaks_the_factory_app_until_repaired() {
+        let start = Instant::now();
+        let at = || start.elapsed().as_secs_f32();
+        let path = crate::firmware::path().expect("no home directory");
+        let mut firmware = crate::firmware::load(&path).expect("firmware file missing or not the pinned build");
+        depthai::patch_frame_sizes(&mut firmware);
+        let image = depthai::boot_image(&firmware);
+        restore_factory().expect("the camera is not settled in its factory mode");
+
+        let running = load_firmware(&image).expect("the firmware did not load");
+        let worker = Worker::start(Session::start(&running, &Settings::default()).expect("the pipeline did not start"));
+        let mut video = Video::open();
+        watch(&mut video, Some(&worker), 3.0);
+        drop(video);
+        worker.listen(2.0);
+        reboot_to_bootloader(&running).unwrap();
+        let _ = worker.thread.join();
+        let broken = restore_factory();
+        eprintln!("+{:.2} s: after a plain restart with video stopped: {broken:x?}", at());
+
+        let repaired = repair(&image);
+        eprintln!("+{:.2} s: after repair: {repaired:x?}", at());
+        repaired.expect("the camera was not mended; unplug it and plug it back in");
+        assert_eq!(
+            broken,
+            Err(NotRestored::Restarting),
+            "this camera does not have the fault"
+        );
     }
 }

@@ -35,13 +35,22 @@ pub fn white_balance(settings: &Settings) -> Vec<u8> {
     message.encode()
 }
 
+/// Both settings in one message.
+pub fn all(settings: &Settings) -> Vec<u8> {
+    both(settings).encode()
+}
+
 /// Both settings as the bare structure a pipeline takes for the camera's
 /// starting state.
 pub fn initial(settings: &Settings) -> Vec<u8> {
+    both(settings).structure()
+}
+
+fn both(settings: &Settings) -> Message {
     let mut message = Message::default();
     message.set_focus(settings);
     message.set_white_balance(settings);
-    message.structure()
+    message
 }
 
 /// The structure with no commands in it.

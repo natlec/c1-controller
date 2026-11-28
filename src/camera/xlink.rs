@@ -15,6 +15,25 @@ use std::time::{Duration, Instant};
 
 use crate::usbfs::Pipe;
 
+/// What a link runs over: something that carries whole transfers each way.
+pub trait Transport {
+    /// Send all of `data`.
+    fn write(&self, data: &[u8], timeout: Duration) -> io::Result<()>;
+    /// Receive one transfer of at most `buffer.len()` bytes; `TimedOut` if
+    /// none arrives.
+    fn read(&self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize>;
+}
+
+impl Transport for Pipe {
+    fn write(&self, data: &[u8], timeout: Duration) -> io::Result<()> {
+        Pipe::write(self, data, timeout)
+    }
+
+    fn read(&self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        Pipe::read(self, buffer, timeout)
+    }
+}
+
 const HEADER_LENGTH: usize = 84;
 /// Largest payload accepted from the device. Its replies and log lines are
 /// far smaller.
@@ -91,8 +110,8 @@ impl Header {
 }
 
 /// An open link to the camera in one of its boot stages.
-pub struct Link {
-    pipe: Pipe,
+pub struct Link<T = Pipe> {
+    pipe: T,
     next_id: i32,
     /// Stream names and the number the device uses for each.
     streams: Vec<(String, u32)>,
@@ -107,9 +126,9 @@ pub struct Link {
     started: Instant,
 }
 
-impl Link {
+impl<T: Transport> Link<T> {
     /// Start a link by checking that the device answers a ping.
-    pub fn connect(pipe: Pipe, timeout: Duration) -> io::Result<Self> {
+    pub fn connect(pipe: T, timeout: Duration) -> io::Result<Self> {
         let mut link = Self {
             pipe,
             next_id: FIRST_ID,
@@ -375,6 +394,287 @@ fn refused() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// A pretend device on the other end of a link. It answers the host's
+    /// requests the way the camera does, and can be told to behave in the
+    /// ways that have caught this code out.
+    #[derive(Default)]
+    struct Device {
+        /// Transfers waiting for the host to read.
+        outgoing: RefCell<VecDeque<Vec<u8>>>,
+        /// A write header from the host whose payload has not arrived yet.
+        awaiting: RefCell<Option<Header>>,
+        /// Everything the host has sent.
+        heard: RefCell<Vec<(Header, Vec<u8>)>>,
+        /// Requests of its own to slip in before it answers the host's next
+        /// request to create a stream.
+        interject: RefCell<Vec<Header>>,
+        /// Ask the host to release each packet it writes, after acknowledging.
+        asks_release: Cell<bool>,
+    }
+
+    impl Device {
+        fn say(&self, header: &Header) {
+            self.outgoing.borrow_mut().push_back(header.encode().to_vec());
+        }
+
+        /// Write a packet to the host, as the firmware does unprompted.
+        fn writes(&self, stream: u32, data: &[u8]) {
+            let mut header = Header::new(WRITE);
+            (header.id, header.stream, header.size) = (900, stream, data.len() as u32);
+            self.say(&header);
+            self.outgoing.borrow_mut().push_back(data.to_vec());
+        }
+
+        fn creates(name: &str) -> Header {
+            let mut header = Header::new(CREATE_STREAM);
+            (header.id, header.name, header.size) = (901, name.into(), 64);
+            header
+        }
+
+        fn hears(&self, header: Header, payload: Vec<u8>) {
+            let mut reply = Header::new(header.kind + RESPONSE);
+            (reply.id, reply.stream, reply.size) = (header.id, header.stream, header.size);
+            match header.kind {
+                CREATE_STREAM => {
+                    for request in self.interject.borrow_mut().drain(..) {
+                        self.say(&request);
+                    }
+                    reply.name = header.name.clone();
+                    self.say(&reply);
+                }
+                WRITE => {
+                    self.say(&reply);
+                    if self.asks_release.get() {
+                        let mut release = Header::new(READ_RELEASE);
+                        (release.id, release.stream, release.size) = (902, header.stream, header.size);
+                        self.say(&release);
+                    }
+                }
+                PING | READ_RELEASE => self.say(&reply),
+                _ => {}
+            }
+            self.heard.borrow_mut().push((header, payload));
+        }
+
+        /// What the host has sent of one kind.
+        fn heard(&self, kind: i32) -> Vec<(Header, Vec<u8>)> {
+            let heard = self.heard.borrow();
+            heard
+                .iter()
+                .filter(|(header, _)| header.kind == kind)
+                .cloned()
+                .collect()
+        }
+    }
+
+    impl Transport for &Device {
+        fn write(&self, data: &[u8], _: Duration) -> io::Result<()> {
+            if let Some(header) = self.awaiting.take() {
+                assert_eq!(data.len(), header.size as usize, "payload length");
+                self.hears(header, data.to_vec());
+                return Ok(());
+            }
+            let header = Header::decode(data.try_into().expect("a header is 84 bytes"));
+            if header.kind == WRITE && header.size > 0 {
+                self.awaiting.replace(Some(header));
+            } else {
+                self.hears(header, Vec::new());
+            }
+            Ok(())
+        }
+
+        fn read(&self, buffer: &mut [u8], _: Duration) -> io::Result<usize> {
+            let Some(transfer) = self.outgoing.borrow_mut().pop_front() else {
+                std::thread::sleep(Duration::from_millis(1));
+                return Err(io::ErrorKind::TimedOut.into());
+            };
+            assert!(transfer.len() <= buffer.len(), "the host asked for too little");
+            buffer[..transfer.len()].copy_from_slice(&transfer);
+            Ok(transfer.len())
+        }
+    }
+
+    const SOON: Duration = Duration::from_millis(100);
+
+    fn connect(device: &Device) -> Link<&Device> {
+        Link::connect(device, SOON).expect("the device answers pings")
+    }
+
+    #[test]
+    fn connecting_pings_and_silence_times_out() {
+        let device = Device::default();
+        let link = connect(&device);
+        assert_eq!(device.heard(PING).len(), 1);
+        drop(link);
+
+        // A device that hears the ping but never answers.
+        struct Mute;
+        impl Transport for Mute {
+            fn write(&self, _: &[u8], _: Duration) -> io::Result<()> {
+                Ok(())
+            }
+            fn read(&self, _: &mut [u8], _: Duration) -> io::Result<usize> {
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        }
+        let error = Link::connect(Mute, Duration::from_millis(20)).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// The firmware creates its own streams while ours are being set up. It
+    /// once got the number we were in the middle of asking for, and a focus
+    /// command then reached its clock instead of its camera.
+    #[test]
+    fn a_stream_the_device_creates_mid_request_gets_its_own_number() {
+        let device = Device::default();
+        let mut link = connect(&device);
+        let first = link.open_stream("__rpc_main", 64).unwrap();
+        device.interject.borrow_mut().push(Device::creates("__timesync"));
+        let control = link.open_stream("control", 64).unwrap();
+
+        let granted = device.heard(CREATE_STREAM + RESPONSE);
+        let (timesync, _) = granted.iter().find(|(header, _)| header.name == "__timesync").unwrap();
+        assert_ne!(timesync.stream, control);
+        assert_ne!(timesync.stream, first);
+        assert_eq!(link.stream_name(timesync.stream), Some("__timesync"));
+        assert_eq!(link.stream_name(control), Some("control"));
+
+        // Opening a stream again joins it under the same number.
+        assert_eq!(link.open_stream("control", 64).unwrap(), control);
+    }
+
+    /// The bootloader acknowledges a command, then asks for the packet to
+    /// be released, and restarts itself if nobody answers. Listening has to
+    /// go on after the write has returned.
+    #[test]
+    fn a_release_request_after_the_acknowledgement_is_answered() {
+        let device = Device::default();
+        device.asks_release.set(true);
+        let mut link = connect(&device);
+        let stream = link.open_stream("__bootloader", 64).unwrap();
+        link.write(stream, &[0; 4], SOON).unwrap();
+        assert_eq!(device.heard(WRITE)[0].1, [0; 4]);
+        assert!(
+            device.heard(READ_RELEASE + RESPONSE).is_empty(),
+            "nothing has listened yet"
+        );
+        link.idle(Duration::from_millis(20)).unwrap();
+        assert_eq!(device.heard(READ_RELEASE + RESPONSE).len(), 1);
+    }
+
+    #[test]
+    fn the_clock_is_answered_on_its_own_stream() {
+        let device = Device::default();
+        device.interject.borrow_mut().push(Device::creates("__timesync"));
+        let mut link = connect(&device);
+        let control = link.open_stream("control", 64).unwrap();
+        let granted = device.heard(CREATE_STREAM + RESPONSE);
+        let timesync = granted
+            .iter()
+            .find(|(header, _)| header.name == "__timesync")
+            .unwrap()
+            .0
+            .stream;
+
+        device.writes(timesync, &[0; 8]);
+        link.idle(Duration::from_millis(20)).unwrap();
+        let answers = device.heard(WRITE);
+        assert_eq!(answers.len(), 1);
+        assert_eq!((answers[0].0.stream, answers[0].1.len()), (timesync, 16));
+        assert_ne!(answers[0].0.stream, control);
+        // The device's packet was acknowledged and released, and is not
+        // mistaken for a reply to anything.
+        assert_eq!(device.heard(WRITE + RESPONSE).len(), 1);
+        assert_eq!(device.heard(READ_RELEASE).len(), 1);
+        assert_eq!(
+            link.read(control, Duration::from_millis(10)).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn packets_are_kept_per_stream_and_the_log_apart() {
+        let device = Device::default();
+        device.interject.borrow_mut().push(Device::creates("__log"));
+        let mut link = connect(&device);
+        let rpc = link.open_stream("__rpc_main", 64).unwrap();
+        let other = link.open_stream("other", 64).unwrap();
+        let log = device.heard(CREATE_STREAM + RESPONSE)[0].0.stream;
+
+        device.writes(other, b"for other");
+        device.writes(log, b"\x01\x02UvcDevice_Start\x00");
+        device.writes(rpc, b"reply");
+        assert_eq!(link.read(rpc, SOON).unwrap(), b"reply");
+        assert_eq!(link.read(other, SOON).unwrap(), b"for other");
+        assert_eq!(link.take_log().as_deref(), Some("UvcDevice_Start"));
+        assert_eq!(link.take_log(), None);
+    }
+
+    #[test]
+    fn the_watchdog_is_fed_while_idle_and_while_waiting() {
+        let device = Device::default();
+        let mut link = connect(&device);
+        link.open_watchdog(64).unwrap();
+        let rpc = link.open_stream("__rpc_main", 64).unwrap();
+        let fed = |device: &Device| {
+            device
+                .heard(WRITE)
+                .iter()
+                .filter(|(_, data)| data == &KEEPALIVE)
+                .count()
+        };
+        assert_eq!(fed(&device), 1);
+        link.idle(FEED_INTERVAL + Duration::from_millis(100)).unwrap();
+        assert_eq!(fed(&device), 2);
+        // Waiting for a reply that never comes must not starve it either.
+        assert!(link.read(rpc, FEED_INTERVAL + Duration::from_millis(100)).is_err());
+        assert_eq!(fed(&device), 3);
+    }
+
+    #[test]
+    fn nonsense_from_the_device_ends_the_link() {
+        for (kind, size) in [(7, 0), (15, 0), (-1, 0), (WRITE, MAX_PAYLOAD + 1)] {
+            let device = Device::default();
+            let mut link = connect(&device);
+            let mut header = Header::new(kind);
+            header.size = size;
+            device.say(&header);
+            let error = link.idle(Duration::from_millis(20)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "kind {kind}, size {size}");
+        }
+        // The largest payload allowed is still read.
+        let device = Device::default();
+        let mut link = connect(&device);
+        let stream = link.open_stream("big", 64).unwrap();
+        device.writes(stream, &vec![7; MAX_PAYLOAD as usize]);
+        assert_eq!(link.read(stream, SOON).unwrap().len(), MAX_PAYLOAD as usize);
+    }
+
+    #[test]
+    fn a_refused_write_is_an_error() {
+        // Answers every write with the acknowledged flag clear.
+        struct Refusing<'a>(&'a Device);
+        impl Transport for Refusing<'_> {
+            fn write(&self, data: &[u8], timeout: Duration) -> io::Result<()> {
+                self.0.write(data, timeout)?;
+                let mut outgoing = self.0.outgoing.borrow_mut();
+                if let Some(last) = outgoing.back_mut().filter(|last| last[4] as i32 == WRITE + RESPONSE) {
+                    last[80] = 0;
+                }
+                Ok(())
+            }
+            fn read(&self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
+                self.0.read(buffer, timeout)
+            }
+        }
+        let device = Device::default();
+        let mut link = Link::connect(Refusing(&device), SOON).unwrap();
+        let stream = link.open_stream("control", 64).unwrap();
+        let error = link.write(stream, b"x", SOON).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ECONNREFUSED));
+    }
 
     #[test]
     fn header_layout() {
