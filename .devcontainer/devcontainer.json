@@ -1,0 +1,6 @@
+{
+  "name": "c1-controller",
+  "build": { "dockerfile": "Dockerfile" },
+  // Lets the container read the mounted source on SELinux hosts such as Fedora.
+  "runArgs": ["--security-opt", "label=disable"]
+}

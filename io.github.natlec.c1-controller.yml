@@ -1,0 +1,42 @@
+app-id: io.github.natlec.c1-controller
+runtime: org.gnome.Platform
+runtime-version: '51'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: c1-control
+
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  # Webcam nodes (/dev/video*). Flatpak has no narrower permission that
+  # still allows changing camera controls.
+  - --device=all
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/c1-control/cargo
+
+modules:
+  - name: c1-control
+    buildsystem: simple
+    build-options:
+      # Lets cargo download the crates pinned in Cargo.lock. Fine for a local
+      # build; Flathub would need them vendored instead.
+      build-args:
+        - --share=network
+    build-commands:
+      - cargo build --release --locked
+      - install -Dm755 target/release/c1-control /app/bin/c1-control
+      - install -Dm644 data/io.github.natlec.c1-controller.desktop -t /app/share/applications
+      - install -Dm644 data/io.github.natlec.c1-controller.metainfo.xml -t /app/share/metainfo
+      - install -Dm644 data/io.github.natlec.c1-controller.svg -t /app/share/icons/hicolor/scalable/apps
+    sources:
+      - type: dir
+        path: .
+        skip:
+          - target
+          - build-dir
+          - .flatpak-builder

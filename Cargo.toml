@@ -1,0 +1,19 @@
+[package]
+name = "c1-controller"
+version = "0.1.0"
+description = "Libadwaita application for the Opal C1 webcam"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+libc = "0.2"
+# Already in the tree through glib; used to hand preview frames to the UI thread
+futures-channel = "0.3"
+futures-util = { version = "0.3", default-features = false }
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

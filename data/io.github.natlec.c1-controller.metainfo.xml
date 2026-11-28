@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.natlec.c1-controller</id>
+  <name>C1 Controller</name>
+  <summary>Controls for the Opal C1 webcam</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      A small control panel for the Opal C1 webcam: exposure, gain, image
+      settings and a live preview.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.natlec.c1-controller.desktop</launchable>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-11-28"/>
+  </releases>
+</component>
