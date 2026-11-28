@@ -11,12 +11,17 @@
     // Raw USB access (character major 189), for loading firmware into the
     // camera. A rule plus the mount below, because the camera gets a new
     // device node each time it reboots.
-    "--device-cgroup-rule=c 189:* rmw"
+    "--device-cgroup-rule=c 189:* rmw",
+    // Video nodes by class (character major 81) as well, in case the camera
+    // comes back from a reboot under a new node number.
+    "--device-cgroup-rule=c 81:* rmw"
   ],
   // The host's Wayland socket, so `cargo run` opens a window on the desktop.
   "mounts": [
     "source=${localEnv:XDG_RUNTIME_DIR}/${localEnv:WAYLAND_DISPLAY:wayland-0},target=/run/user/0/wayland-0,type=bind",
-    "source=/dev/bus/usb,target=/dev/bus/usb,type=bind"
+    // Read-only stops the container removing the host's device nodes; the
+    // devices themselves can still be opened for writing.
+    "source=/dev/bus/usb,target=/dev/bus/usb,type=bind,readonly"
   ],
   "containerEnv": {
     "XDG_RUNTIME_DIR": "/run/user/0",
