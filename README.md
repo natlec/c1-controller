@@ -26,11 +26,12 @@ Unlocking takes about three seconds, during which the camera restarts and
 other apps lose its picture. Locking again takes about thirteen. Focus and
 white balance choices are saved in `~/.config/c1-controller/settings`.
 
-Unlocking needs the firmware file
-`depthai-device-openvino-2021.4-26f3d76548489ac14bc1c8ea9ef5ffc842e8adf7.cmd`
-in `~/.local/share/c1-controller/`. It is one member of Luxonis's
-[device firmware archive](https://artifacts.luxonis.com/artifactory/luxonis-myriad-snapshot-local/depthai-device-side/26f3d76548489ac14bc1c8ea9ef5ffc842e8adf7/depthai-device-fwp-26f3d76548489ac14bc1c8ea9ef5ffc842e8adf7.tar.xz).
-The app checks its SHA-256 and refuses any other file.
+The first time it is unlocked, the app asks before downloading the firmware
+from Luxonis, its maker (8 MB from `artifacts.luxonis.com`). The archive and
+the firmware inside it are each checked against a SHA-256 fixed in the app,
+and nothing is kept unless both match. The firmware is then saved in
+`~/.local/share/c1-controller/` (inside `~/.var/app/io.github.natlec.c1-controller/data/`
+for the Flatpak), and later unlocks need no network.
 
 ## Build & Install Flatpak
 
@@ -66,7 +67,10 @@ cargo clippy
 
 The container is given the host's Wayland socket, the camera's video nodes
 and raw USB access, so `cargo run` opens the app on the desktop. The camera
-must be plugged in when the container starts.
+must be plugged in when the container starts. The firmware file is fetched
+into a volume when the container is created
+(`.devcontainer/fetch-firmware.sh`), so the tests never wait for the
+download prompt. Saved settings are kept in a volume too.
 
 Tests that need a camera are marked `#[ignore]`. They restart the camera and
 leave it in its factory mode:
@@ -82,7 +86,8 @@ demo camera mimics a stock Opal C1.
 
 The Flatpak has display access and `--device=all`, which it needs to open
 `/dev/video*` and, for unlocking, the camera's node under `/dev/bus/usb`. It
-has no network, no home directory access and no D-Bus services.
+has network access, which it uses only for the firmware download described
+above, and no home directory access or D-Bus services.
 
 Outside the devcontainer, unlocking also needs permission to open the
 camera's USB node, which a udev rule on the host grants:
@@ -103,7 +108,7 @@ SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="03e7", ATTR{idPro
 | `src/camera/xlink.rs` | XLink, the link protocol the firmware and bootloader speak. |
 | `src/camera/depthai.rs`, `pipeline.rs`, `rpc.rs`, `nop.rs`, `control.rs` | What is sent over the link: boot image, pipeline, calls and control messages, each checked against reference bytes. |
 | `src/usbfs.rs` | Raw USB through the kernel's usbfs, with the rest of the `unsafe` code. |
-| `src/firmware.rs`, `src/settings.rs` | The pinned firmware file; saved focus and white balance. |
+| `src/firmware.rs`, `src/settings.rs` | Downloading and checking the pinned firmware; saved focus and white balance. |
 | `src/camera/demo.rs` | Pretend camera for UI work. |
 | `src/preview.rs`, `src/convert.rs` | Capture thread and NV12/YUYV to RGB conversion. |
 | `src/window.rs` | The window. It knows only the `Camera` trait. |

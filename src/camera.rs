@@ -100,6 +100,24 @@ pub trait Camera {
     fn take_error(&mut self) -> Option<String> {
         None
     }
+
+    /// Something the camera needs the user's agreement for before it goes
+    /// ahead, handed over once.
+    fn take_prompt(&mut self) -> Option<Prompt> {
+        None
+    }
+}
+
+/// A question for the user, answered by agreeing or cancelling.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Prompt {
+    pub heading: String,
+    pub body: String,
+    /// Label of the button that agrees.
+    pub accept: String,
+    /// What to pass to [`Camera::set`] if the user agrees.
+    pub id: u32,
+    pub value: i64,
 }
 
 #[derive(Clone, PartialEq, Debug)]

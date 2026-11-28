@@ -19,9 +19,11 @@ use std::time::{Duration, Instant};
 
 use super::opal::{self, Session, Stage};
 use super::uvc::{self, UvcCamera};
-use super::{Camera, Control, Group, Kind, control, depthai, pipeline};
+use super::{Camera, Control, Group, Kind, Prompt, control, depthai, pipeline};
 use crate::firmware;
 use crate::settings::{Settings, WHITE_BALANCE_MAX, WHITE_BALANCE_MIN};
+use gtk::gio;
+use gtk::gio::prelude::*;
 
 pub const NAME: &str = "Opal C1";
 
@@ -32,6 +34,8 @@ const AUTO_FOCUS: u32 = 2;
 const LENS_POSITION: u32 = 3;
 const AUTO_WHITE_BALANCE: u32 = 4;
 const WHITE_BALANCE: u32 = 5;
+/// Not a control that is shown: set when the user agrees to the download.
+const DOWNLOAD_AND_UNLOCK: u32 = 6;
 
 /// Whether a C1 is connected, in any of its boot stages.
 pub fn present() -> bool {
@@ -56,7 +60,11 @@ struct Shared {
 }
 
 enum Command {
-    Unlock(Settings),
+    Unlock {
+        settings: Settings,
+        /// Whether the user agreed to fetch the firmware if it is missing.
+        download: bool,
+    },
     Focus(Settings),
     WhiteBalance(Settings),
     Lock,
@@ -71,6 +79,10 @@ pub struct C1Camera {
     shared: Arc<Mutex<Shared>>,
     /// The state the window was last told about.
     seen: State,
+    /// A question waiting for the window to ask it.
+    prompt: Option<Prompt>,
+    /// Stops a download when the camera is let go of.
+    cancel: gio::Cancellable,
     commands: Option<Sender<Command>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -84,9 +96,10 @@ impl C1Camera {
             error: None,
         }));
         let (commands, inbox) = mpsc::channel();
+        let cancel = gio::Cancellable::new();
         let worker = std::thread::Builder::new().name("c1".into()).spawn({
-            let shared = shared.clone();
-            move || work(&inbox, &shared)
+            let (shared, cancel) = (shared.clone(), cancel.clone());
+            move || work(&inbox, &shared, &cancel)
         })?;
         let mut camera = Self {
             uvc: None,
@@ -95,6 +108,8 @@ impl C1Camera {
             settings_path,
             shared,
             seen: State::Factory,
+            prompt: None,
+            cancel,
             commands: Some(commands),
             worker: Some(worker),
         };
@@ -109,6 +124,17 @@ impl C1Camera {
             .ok_or_else(gone)?
             .send(command)
             .map_err(|_| gone())
+    }
+
+    fn unlock(&mut self, download: bool) -> io::Result<()> {
+        // Let go of the webcam side before it disappears.
+        self.uvc = None;
+        self.node = None;
+        lock(&self.shared).state = State::Busy(STARTING);
+        self.send(Command::Unlock {
+            settings: self.settings,
+            download,
+        })
     }
 
     fn save(&self) {
@@ -203,14 +229,19 @@ impl Camera for C1Camera {
         let out_of_range = |_| io::Error::from_raw_os_error(libc::ERANGE);
         match id {
             UNLOCK => match (value != 0, self.seen) {
-                (true, State::Factory) => {
-                    // Let go of the webcam side before it disappears.
-                    self.uvc = None;
-                    self.node = None;
-                    lock(&self.shared).state = State::Busy(STARTING);
-                    self.send(Command::Unlock(self.settings))
-                }
+                (true, State::Factory) => match firmware::path() {
+                    Some(path) if !firmware::installed(&path) => {
+                        // Nothing is fetched without the user's say-so.
+                        self.prompt = Some(download_prompt(&path));
+                        Ok(())
+                    }
+                    _ => self.unlock(false),
+                },
                 (false, State::Unlocked) => self.send(Command::Lock),
+                _ => Ok(()),
+            },
+            DOWNLOAD_AND_UNLOCK => match self.seen {
+                State::Factory => self.unlock(true),
                 _ => Ok(()),
             },
             AUTO_FOCUS | LENS_POSITION => {
@@ -269,12 +300,34 @@ impl Camera for C1Camera {
     fn take_error(&mut self) -> Option<String> {
         lock(&self.shared).error.take()
     }
+
+    fn take_prompt(&mut self) -> Option<Prompt> {
+        self.prompt.take()
+    }
+}
+
+fn download_prompt(path: &Path) -> Prompt {
+    let directory = path.parent().unwrap_or(path).display();
+    Prompt {
+        heading: "Download Camera Firmware?".into(),
+        body: format!(
+            "Focus and white balance need different firmware, which the camera runs from memory \
+             until it is locked again or unplugged. Nothing on the camera is overwritten.\n\n\
+             The firmware is an 8 MB download from its maker, Luxonis ({}). It is checked \
+             before use and kept in {directory}.",
+            firmware::ARCHIVE_HOST
+        ),
+        accept: "_Download".into(),
+        id: DOWNLOAD_AND_UNLOCK,
+        value: 1,
+    }
 }
 
 impl Drop for C1Camera {
     fn drop(&mut self) {
         // Hanging up tells the worker to hand the camera back. Wait for it,
         // or the process could exit with the firmware still running.
+        self.cancel.cancel();
         self.commands = None;
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -287,6 +340,7 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 }
 
 const STARTING: &str = "Starting the camera…";
+const DOWNLOADING: &str = "Downloading the camera firmware…";
 const RETURNING: &str = "Returning the camera to its factory mode…";
 
 /// How a spell with the firmware ended.
@@ -297,19 +351,20 @@ enum Ended {
     Closed,
 }
 
-fn work(commands: &Receiver<Command>, shared: &Mutex<Shared>) {
+fn work(commands: &Receiver<Command>, shared: &Mutex<Shared>, cancel: &gio::Cancellable) {
     loop {
         // A factory camera needs nothing from us until it is unlocked.
-        let settings = match commands.recv() {
-            Ok(Command::Unlock(settings)) => settings,
+        let (settings, download) = match commands.recv() {
+            Ok(Command::Unlock { settings, download }) => (settings, download),
             Ok(_) => continue,
             Err(_) => return,
         };
         lock(shared).state = State::Busy(STARTING);
-        let ended = unlocked(commands, shared, settings);
+        let image = firmware_image(shared, download, cancel);
+        let ended = image.and_then(|image| unlocked(commands, shared, settings, &image));
 
         // However it ended, the firmware must not be left running.
-        if matches!(ended, Ok(Ended::Closed)) {
+        if matches!(ended, Ok(Ended::Closed)) || cancel.is_cancelled() {
             restore(false);
             return;
         }
@@ -327,18 +382,38 @@ fn work(commands: &Receiver<Command>, shared: &Mutex<Shared>) {
     }
 }
 
-/// Load the firmware and attend to it until told to stop.
-fn unlocked(commands: &Receiver<Command>, shared: &Mutex<Shared>, settings: Settings) -> io::Result<Ended> {
-    let path = firmware::path().ok_or_else(|| io::Error::other("no home directory to look for firmware in"))?;
-    let mut image = firmware::load(&path).map_err(|error| match error.kind() {
+/// The image to boot the camera with, fetching the firmware first if it is
+/// missing and the user agreed to that.
+fn firmware_image(shared: &Mutex<Shared>, download: bool, cancel: &gio::Cancellable) -> io::Result<Vec<u8>> {
+    let path = firmware::path().ok_or_else(|| io::Error::other("no home directory to keep firmware in"))?;
+    let mut loaded = firmware::load(&path);
+    let unusable = |error: &io::Error| matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData);
+    if download && loaded.as_ref().is_err_and(unusable) {
+        lock(shared).state = State::Busy(DOWNLOADING);
+        firmware::download(&path, cancel).map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidData => io::Error::other("the download was not the expected firmware"),
+            _ => io::Error::other(format!("the firmware download failed ({error})")),
+        })?;
+        lock(shared).state = State::Busy(STARTING);
+        loaded = firmware::load(&path);
+    }
+    let mut firmware = loaded.map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => io::Error::other(format!("the firmware file is missing ({})", path.display())),
         io::ErrorKind::InvalidData => io::Error::other("the firmware file is not the build this app supports"),
         _ => error,
     })?;
-    depthai::patch_frame_sizes(&mut image);
-    let image = depthai::boot_image(&image);
+    depthai::patch_frame_sizes(&mut firmware);
+    Ok(depthai::boot_image(&firmware))
+}
 
-    let device = opal::load_firmware(&image).map_err(|error| match error.kind() {
+/// Load the firmware into the camera and attend to it until told to stop.
+fn unlocked(
+    commands: &Receiver<Command>,
+    shared: &Mutex<Shared>,
+    settings: Settings,
+    image: &[u8],
+) -> io::Result<Ended> {
+    let device = opal::load_firmware(image).map_err(|error| match error.kind() {
         io::ErrorKind::PermissionDenied => io::Error::other("no permission to use its USB channel"),
         _ => error,
     })?;
@@ -355,7 +430,7 @@ fn unlocked(commands: &Receiver<Command>, shared: &Mutex<Shared>, settings: Sett
                 Ok(Command::Focus(settings)) => focus = Some(control::focus(&settings)),
                 Ok(Command::WhiteBalance(settings)) => white_balance = Some(control::white_balance(&settings)),
                 Ok(Command::Lock) => return Ok(Ended::Locked),
-                Ok(Command::Unlock(_)) => {}
+                Ok(Command::Unlock { .. }) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(Ended::Closed),
             }
@@ -438,12 +513,21 @@ mod tests {
         assert!(!value(&mut camera, AUTO_FOCUS).enabled);
 
         camera.set(UNLOCK, 1).unwrap();
+        // With no firmware file (an empty `XDG_DATA_HOME`, say) the camera
+        // asks first, and nothing happens until the answer.
+        if let Some(prompt) = camera.take_prompt() {
+            eprintln!(
+                "+{:.2} s: asked: {} / {}",
+                at(),
+                prompt.heading,
+                prompt.body.replace('\n', " ")
+            );
+            assert!(!camera.poll() && camera.status().is_none() && camera.video_device().is_some());
+            camera.set(prompt.id, prompt.value).unwrap();
+        }
         assert!(camera.poll());
-        assert_eq!(
-            (camera.status().as_deref(), camera.video_device()),
-            (Some(STARTING), None)
-        );
-        wait(&mut camera, 20, |camera| {
+        assert!(camera.status().is_some() && camera.video_device().is_none());
+        wait(&mut camera, 60, |camera| {
             camera.status().is_none() && camera.video_device().is_some()
         });
         let listed = names(&mut camera);

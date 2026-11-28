@@ -25,8 +25,13 @@
     // Named volumes, so Git settings and Claude Code's login, history and
     // memory survive a container rebuild.
     "source=c1-controller-git,target=/root/.config/git,type=volume",
-    "source=c1-controller-claude,target=/root/.claude,type=volume"
+    "source=c1-controller-claude,target=/root/.claude,type=volume",
+    // The camera firmware the app loads, fetched once by the command below.
+    "source=c1-controller-data,target=/root/.local/share/c1-controller,type=volume",
+    // The app's saved focus and white balance settings.
+    "source=c1-controller-config,target=/root/.config/c1-controller,type=volume"
   ],
+  "postCreateCommand": "sh .devcontainer/fetch-firmware.sh",
   "containerEnv": {
     "XDG_RUNTIME_DIR": "/run/user/0",
     "WAYLAND_DISPLAY": "wayland-0",

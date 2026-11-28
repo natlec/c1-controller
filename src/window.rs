@@ -316,6 +316,28 @@ impl Ui {
         }
     }
 
+    /// Put a question from the camera to the user, and act on a yes.
+    fn ask(self: &Rc<Self>) {
+        let prompt = self
+            .camera
+            .borrow_mut()
+            .as_mut()
+            .and_then(|camera| camera.take_prompt());
+        let Some(prompt) = prompt else { return };
+        let dialog = adw::AlertDialog::new(Some(&prompt.heading), Some(&prompt.body));
+        dialog.add_responses(&[("cancel", "_Cancel"), ("accept", &prompt.accept)]);
+        dialog.set_response_appearance("accept", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("accept"));
+        dialog.set_close_response("cancel");
+        let weak = Rc::downgrade(self);
+        dialog.connect_response(Some("accept"), move |_, _| {
+            if let Some(ui) = weak.upgrade() {
+                ui.apply(prompt.id, prompt.value);
+            }
+        });
+        dialog.present(Some(&self.window));
+    }
+
     /// Catch up with a camera that has changed state by itself.
     fn poll(self: &Rc<Self>) {
         let news = self
@@ -327,6 +349,7 @@ impl Ui {
         if let Some(error) = error {
             self.toast(&error);
         }
+        self.ask();
         if changed {
             self.load_modes();
             self.refresh();
@@ -566,6 +589,7 @@ impl Ui {
         if let Some(Err(err)) = result {
             self.toast(&format!("The camera rejected that change: {err}"));
         }
+        self.ask();
         self.schedule_refresh();
     }
 

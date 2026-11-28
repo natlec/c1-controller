@@ -10,6 +10,9 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --share=ipc
+  # Only used to download the camera's firmware from Luxonis, once, after
+  # the user agrees to it.
+  - --share=network
   # Webcam nodes (/dev/video*). Flatpak has no narrower permission that
   # still allows changing camera controls.
   - --device=all
