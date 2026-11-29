@@ -3,7 +3,6 @@
 //! Nothing here knows about a particular camera. The window is built from
 //! what [`crate::camera`] reports.
 
-mod convert;
 pub mod preview;
 mod tray;
 mod window;

@@ -830,8 +830,6 @@ impl Ui {
     }
 
     fn restart_preview(self: &Rc<Self>) {
-        // Drop the old preview first. Its `Drop` joins the capture thread, so
-        // the device is closed before it is reopened.
         self.preview.take();
         if !self.window.is_visible() {
             return;
@@ -865,8 +863,8 @@ impl Ui {
         let preview = Preview::start(&path, mode, move |event| {
             let Some(ui) = weak.upgrade() else { return };
             match event {
-                Event::Frame(texture) => {
-                    ui.picture.set_paintable(Some(&texture));
+                Event::Showing(paintable) => {
+                    ui.picture.set_paintable(Some(&paintable));
                     ui.preview_area.set_visible_child_name("picture");
                 }
                 Event::Stopped(reason) => ui.show_message(&reason),

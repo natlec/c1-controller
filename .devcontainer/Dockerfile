@@ -5,7 +5,8 @@ RUN dnf -y install --setopt=install_weak_deps=False \
         gtk4-devel libadwaita-devel libsoup3-devel libusb1-devel \
         libglvnd-gles \
         gstreamer1-devel gstreamer1-plugins-base-devel \
-        gstreamer1-plugins-base gstreamer1-plugin-gtk4 \
+        gstreamer1-plugins-base gstreamer1-plugins-good \
+        gstreamer1-plugin-gtk4 \
         pipewire-libs pipewire-gstreamer pipewire-utils \
         openssl3-libs \
     && dnf clean all

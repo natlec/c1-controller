@@ -44,6 +44,9 @@ Timings and limits:
   crashes this firmware on the IMX582 revision of the camera.
 - Focus, white balance and output size are saved in
   `~/.config/c1-controller/settings`.
+- The preview takes its video from PipeWire, so it can run while another
+  PipeWire application uses the camera. It needs PipeWire and its session
+  manager running.
 
 ## Running in the background
 
@@ -89,7 +92,8 @@ flatpak run io.github.natlec.c1-controller
 The first build downloads the GNOME 51 SDK and the Rust SDK extension. Cargo
 then fetches the crates pinned in `Cargo.lock`, which is why the manifest
 gives the build network access. The application links to the runtime's
-libusb.
+libusb and GStreamer, and uses the runtime's PipeWire and GTK 4 GStreamer
+plugins for the preview.
 
 Unlocking needs write access to the camera's USB device node. Install this
 udev rule on the host, then replug the camera:
@@ -106,6 +110,7 @@ sudo udevadm control --reload
 | Permission | Used for |
 |---|---|
 | `--device=all` | `/dev/video*`, and the camera's node under `/dev/bus/usb` |
+| `--filesystem=xdg-run/pipewire-0` | The preview, which takes its video from PipeWire |
 | `--share=network` | The firmware download, after the user accepts the prompt |
 | `--talk-name=org.kde.StatusNotifierWatcher` | The status icon |
 | Wayland, fallback X11, IPC | The window |
@@ -129,11 +134,12 @@ or the camera was not replugged after installing it.
 
 ## Development
 
-The repository includes a devcontainer (Fedora 45 with Rust and the GTK 4,
-libadwaita, libsoup and libusb headers). It mounts the host's Wayland socket, the
+The repository includes a devcontainer (Fedora 45 with Rust, the GTK 4,
+libadwaita, libsoup, libusb and GStreamer headers, and the GStreamer plugins
+the preview uses). It mounts the host's Wayland and PipeWire sockets, the
 camera's video devices and `/dev/bus/usb`, so `cargo run` opens the window
-on the host's desktop. The camera has to be plugged in when the container
-starts. The firmware file and saved settings are kept in volumes;
+on the host's desktop. The camera has to be plugged in, and PipeWire
+running, when the container starts. The firmware file and saved settings are kept in volumes;
 `.devcontainer/fetch-firmware.sh` downloads the firmware when the container
 is created.
 
@@ -176,7 +182,7 @@ The crate has four layers. Each depends only on the ones listed before it.
 |---|---|
 | `src/linux/` | Devices as Linux presents them. |
 | `src/linux/usb.rs` | USB device listing from sysfs, and transfers through libusb, for the camera's vendor interface. |
-| `src/linux/v4l2.rs` | Video devices: enumeration, controls and the capture stream. All `unsafe` code is here. |
+| `src/linux/v4l2.rs` | Video devices: enumeration, controls, and a plain capture stream for the hand-back and the tests. All `unsafe` code is here. |
 | `src/opal.rs` | The Opal C1's vendor USB interface. Holds its error type and what the parts below share. |
 | `src/opal/stage.rs` | Boot stages: finding the camera and loading firmware into it. |
 | `src/opal/session.rs` | The session with running firmware. |
@@ -189,7 +195,7 @@ The crate has four layers. Each depends only on the ones listed before it.
 | `src/camera/demo.rs` | Fake camera for UI work. |
 | `src/ui/window.rs` | The window. Built from the `Camera` trait and nothing else. |
 | `src/ui/tray.rs` | The status icon. |
-| `src/ui/preview.rs`, `convert.rs` | Capture thread; NV12 and YUYV to RGB conversion. |
+| `src/ui/preview.rs` | The preview: a GStreamer pipeline from PipeWire to the window. |
 
 Used by more than one layer:
 

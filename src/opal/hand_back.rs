@@ -4,18 +4,23 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::POLL_PAUSE;
 use super::session::Session;
 use super::stage::{
     Reboots, Stage, VIDEO_NAME, find_next, listed, load_firmware,
     reboot_to_bootloader,
 };
+use super::{POLL_PAUSE, trace};
 use crate::linux::usb::Device;
 use crate::linux::v4l2;
 use crate::settings::Settings;
 
 /// How long the factory app has to stay on the bus to count as restored.
 const SETTLED: Duration = Duration::from_secs(3);
+/// How long [`hand_back`] waits for a busy video device to become free.
+///
+/// PipeWire was measured to release the device about 50 ms after its last
+/// client stopped.
+const BUSY_PATIENCE: Duration = Duration::from_millis(500);
 /// How many times the factory app can appear under a new device number
 /// before it is reported as `Restarting`.
 const MAX_APPEARANCES: u32 = 3;
@@ -60,15 +65,30 @@ pub fn hand_back(
     let node = v4l2::capture_devices()
         .into_iter()
         .find(|(name, _)| name.contains(VIDEO_NAME));
-    // Starting a stream fails with `EBUSY` if another application is
-    // already streaming, which serves the same purpose.
-    let stream = node.and_then(|(_, path)| start_stream(&path).ok());
+    // Starting a stream fails with `EBUSY` while another process is
+    // streaming, which serves the same purpose. PipeWire also holds the
+    // device for a moment after its last client has stopped, so a busy
+    // device is tried again for a short time.
+    let busy_until = Instant::now() + BUSY_PATIENCE;
+    let stream = node.and_then(|(_, path)| {
+        loop {
+            match start_stream(&path) {
+                Err(error)
+                    if error.raw_os_error() == Some(libc::EBUSY)
+                        && Instant::now() < busy_until
+                        && service(POLL_PAUSE) => {}
+                started => return started.ok(),
+            }
+        }
+    });
+    trace(|| format!("hand-back: started a stream: {}", stream.is_some()));
     if let Some(stream) = &stream {
         let deadline = Instant::now() + Duration::from_secs(3);
         while !stream.wait(0).unwrap_or(false)
             && Instant::now() < deadline
             && service(POLL_PAUSE)
         {}
+        trace(|| format!("hand-back: frame ready: {:?}", stream.wait(0)));
         // Give the sensor time to finish starting after the first frame.
         service(Duration::from_millis(500));
     }

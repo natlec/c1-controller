@@ -48,6 +48,7 @@ pub const S_FMT: Req<Format> = Req::new(READ | WRITE, 5);
 pub const REQBUFS: Req<RequestBuffers> = Req::new(READ | WRITE, 8);
 pub const QUERYBUF: Req<Buffer> = Req::new(READ | WRITE, 9);
 pub const QBUF: Req<Buffer> = Req::new(READ | WRITE, 15);
+#[cfg(test)]
 pub const DQBUF: Req<Buffer> = Req::new(READ | WRITE, 17);
 pub const STREAMON: Req<i32> = Req::new(WRITE, 18);
 pub const STREAMOFF: Req<i32> = Req::new(WRITE, 19);
@@ -138,20 +139,24 @@ pub fn wait_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
 
 /// A running capture stream.
 ///
-/// Dropping it stops the stream.
+/// The application only needs the camera to be streaming (see
+/// `opal::hand_back`); its preview goes through PipeWire. Reading frames,
+/// and mapping the buffers they arrive in, is compiled for the hardware
+/// tests only. Dropping the value stops the stream.
 pub struct Capture {
     file: File,
+    #[cfg(test)]
     buffers: Vec<Mapping>,
+    #[cfg(test)]
     format: PixFormat,
 }
 
 impl Capture {
-    /// Opens `path`, asks for `fourcc` at `size`, maps `buffers` capture
+    /// Opens `path`, asks for `fourcc` at `size`, queues `buffers` capture
     /// buffers and starts streaming.
     ///
-    /// The driver substitutes the nearest format it supports; check
-    /// [`Capture::format`]. Fails with `EBUSY` if another process is
-    /// streaming from the device.
+    /// The driver substitutes the nearest format it supports. Fails with
+    /// `EBUSY` if another process is streaming from the device.
     pub fn start(
         path: &Path,
         fourcc: u32,
@@ -169,10 +174,12 @@ impl Capture {
         (request.count, request.type_, request.memory) =
             (buffers, BUF_TYPE_VIDEO_CAPTURE, MEMORY_MMAP);
         ioctl(fd, &REQBUFS, &mut request)?;
+        #[cfg(test)]
         let mut mapped = Vec::new();
         for index in 0..request.count {
             let mut buffer = Buffer::mmap_capture(index);
             ioctl(fd, &QUERYBUF, &mut buffer)?;
+            #[cfg(test)]
             mapped.push(Mapping::new(
                 &file,
                 buffer.offset(),
@@ -182,13 +189,20 @@ impl Capture {
         }
         // Constructed before `STREAMON` so that a failure there still runs
         // `drop`.
-        let capture = Self { file, buffers: mapped, format: format.pix() };
+        let capture = Self {
+            file,
+            #[cfg(test)]
+            buffers: mapped,
+            #[cfg(test)]
+            format: format.pix(),
+        };
         let mut stream = BUF_TYPE_VIDEO_CAPTURE as i32;
         ioctl(fd, &STREAMON, &mut stream)?;
         Ok(capture)
     }
 
     /// Returns the format the driver chose.
+    #[cfg(test)]
     pub fn format(&self) -> PixFormat {
         self.format
     }
@@ -203,6 +217,7 @@ impl Capture {
     /// Returns `Ok(None)` without calling `read` if no frame is ready.
     ///
     /// `read` is given `None` for a frame the driver flagged as corrupt.
+    #[cfg(test)]
     pub fn frame<R>(
         &mut self,
         read: impl FnOnce(Option<&[u8]>) -> R,
@@ -238,14 +253,17 @@ impl Drop for Capture {
 }
 
 /// A driver capture buffer mapped into this process.
+#[cfg(test)]
 struct Mapping {
     ptr: *mut libc::c_void,
     len: usize,
 }
 
 // SAFETY: the mapping is owned by this value and only read through `&self`.
+#[cfg(test)]
 unsafe impl Send for Mapping {}
 
+#[cfg(test)]
 impl Mapping {
     fn new(file: &File, offset: u32, len: usize) -> io::Result<Self> {
         // SAFETY: creates a new mapping at an address the kernel chooses. The
@@ -281,6 +299,7 @@ impl Mapping {
     }
 }
 
+#[cfg(test)]
 impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: unmaps exactly the range `new` mapped.
@@ -293,6 +312,7 @@ pub const MEMORY_MMAP: u32 = 1;
 pub const CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
 pub const CAP_STREAMING: u32 = 0x0400_0000;
 pub const CAP_DEVICE_CAPS: u32 = 0x8000_0000;
+#[cfg(test)]
 pub const BUF_FLAG_ERROR: u32 = 0x40;
 pub const FRMSIZE_TYPE_DISCRETE: u32 = 1;
 
@@ -317,11 +337,6 @@ pub const fn fourcc(code: &[u8; 4]) -> u32 {
 pub const PIX_FMT_NV12: u32 = fourcc(b"NV12");
 pub const PIX_FMT_YUYV: u32 = fourcc(b"YUYV");
 pub const PIX_FMT_MJPEG: u32 = fourcc(b"MJPG");
-
-pub const COLORSPACE_REC709: u32 = 3;
-pub const COLORSPACE_JPEG: u32 = 7;
-pub const YCBCR_ENC_709: u32 = 2;
-pub const QUANTIZATION_FULL_RANGE: u32 = 1;
 
 #[repr(C)]
 pub struct Capability {
@@ -386,6 +401,7 @@ impl Format {
         f
     }
 
+    #[cfg(test)]
     pub fn pix(&self) -> PixFormat {
         // SAFETY: every bit pattern is a valid `PixFormat`.
         unsafe { self.fmt.pix }
@@ -446,6 +462,7 @@ impl Buffer {
         b
     }
 
+    #[cfg(test)]
     pub fn offset(&self) -> u32 {
         // SAFETY: every bit pattern is a valid `u32`.
         unsafe { self.m.offset }
