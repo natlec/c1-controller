@@ -4,16 +4,12 @@
   "runArgs": [
     // Lets the container read the mounted source on SELinux hosts such as Fedora.
     "--security-opt", "label=disable",
-    // The webcam. It must be plugged in when the container starts; after
-    // replugging it, restart the container.
-    "--device=/dev/video0",
-    "--device=/dev/video1",
     // Raw USB access (character major 189), for loading firmware into the
     // camera. A rule plus the mount below, because the camera gets a new
     // device node each time it reboots.
     "--device-cgroup-rule=c 189:* rmw",
-    // Video nodes by class (character major 81) as well, in case the camera
-    // comes back from a reboot under a new node number.
+    // Video devices (character major 81). The nodes themselves are made by
+    // video-nodes.sh when the container starts.
     "--device-cgroup-rule=c 81:* rmw"
   ],
   // The host's Wayland socket, so `cargo run` opens a window on the desktop.

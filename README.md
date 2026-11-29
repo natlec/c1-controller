@@ -136,12 +136,12 @@ or the camera was not replugged after installing it.
 
 The repository includes a devcontainer (Fedora 45 with Rust, the GTK 4,
 libadwaita, libsoup, libusb and GStreamer headers, and the GStreamer plugins
-the preview uses). It mounts the host's Wayland and PipeWire sockets, the
-camera's video devices and `/dev/bus/usb`, so `cargo run` opens the window
-on the host's desktop. The camera has to be plugged in, and PipeWire
-running, when the container starts. The firmware file and saved settings are kept in volumes;
-`.devcontainer/fetch-firmware.sh` downloads the firmware when the container
-is created.
+the preview uses). It mounts the host's Wayland and PipeWire sockets and
+`/dev/bus/usb`, and creates nodes for the video devices, so `cargo run` opens
+the window on the host's desktop. PipeWire has to be running when the
+container starts; the camera can be plugged in at any time. The firmware file
+and saved settings are kept in volumes; `.devcontainer/fetch-firmware.sh`
+downloads the firmware when the container is created.
 
 `flatpak-builder` does not work inside the container, which cannot create
 the sandbox it needs. Build the Flatpak on the host.
