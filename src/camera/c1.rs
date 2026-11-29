@@ -23,13 +23,14 @@ use std::time::{Duration, Instant};
 use gtk::gio;
 use gtk::gio::prelude::*;
 
-use super::opal::{self, NotRestored, Reboots, Session};
 use super::uvc::{self, UvcCamera};
-use super::{Camera, Control, Error, Group, Prompt, depthai};
+use super::{Camera, Control, Error, Group, Prompt};
 use crate::error::chain;
 use crate::firmware;
+use crate::linux::usbfs::Device;
+use crate::linux::v4l2;
+use crate::opal::{self, NotRestored, Reboots, Session, image};
 use crate::settings::{SIZES, Settings, WHITE_BALANCE_MAX, WHITE_BALANCE_MIN};
-use crate::usbfs::Device;
 
 pub const NAME: &str = "Opal C1";
 
@@ -381,7 +382,7 @@ impl Camera for C1Camera {
         } else if self.uvc.is_none() {
             // The video device appears shortly after the USB device does,
             // so this can take a few polls to succeed.
-            let node = uvc::discover()
+            let node = v4l2::capture_devices()
                 .into_iter()
                 .find(|(name, _)| name.contains(opal::VIDEO_NAME));
             if let Some((uvc, path)) = node.and_then(|(_, path)| {
@@ -636,8 +637,8 @@ fn firmware_image(
     }
     let mut firmware =
         loaded.map_err(|source| UnlockError::File { path, source })?;
-    depthai::patch_frame_sizes(&mut firmware, size);
-    Ok(depthai::boot_image(&firmware))
+    image::patch_frame_sizes(&mut firmware, size);
+    Ok(image::boot_image(&firmware))
 }
 
 /// Loads the firmware, runs a session until it ends, and hands the camera

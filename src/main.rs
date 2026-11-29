@@ -1,20 +1,16 @@
 mod camera;
-mod convert;
 mod error;
 mod firmware;
-mod preview;
+mod linux;
+mod opal;
 mod settings;
-mod tray;
-mod usbfs;
-mod v4l2;
-mod window;
+mod ui;
 
 use adw::prelude::*;
 use gtk::glib;
 
 fn main() -> glib::ExitCode {
-    let app =
-        adw::Application::builder().application_id(window::APP_ID).build();
+    let app = adw::Application::builder().application_id(ui::APP_ID).build();
     app.connect_startup(|_| {
         adw::StyleManager::default()
             .set_color_scheme(adw::ColorScheme::ForceDark);
@@ -23,7 +19,7 @@ fn main() -> glib::ExitCode {
     // running instance, which shows its window if it was hidden.
     app.connect_activate(|app| match app.windows().first() {
         Some(window) => window.present(),
-        None => window::build(app),
+        None => ui::build(app),
     });
     // Handle SIGINT and SIGTERM through the quit action, so the camera is
     // handed back before the process exits.

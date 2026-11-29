@@ -10,7 +10,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Marks a kernel struct for which the all-zero bit pattern is valid.
 ///
@@ -80,6 +80,40 @@ pub fn open(path: &Path) -> io::Result<File> {
         .write(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
         .open(path)
+}
+
+/// Lists video capture devices as `(name, path)`, in device-number order.
+pub fn capture_devices() -> Vec<(String, PathBuf)> {
+    let Ok(dir) = std::fs::read_dir("/dev") else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<(u32, PathBuf)> = dir
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let number = name.to_str()?.strip_prefix("video")?.parse().ok()?;
+            Some((number, entry.path()))
+        })
+        .collect();
+    nodes.sort();
+
+    nodes
+        .into_iter()
+        .filter_map(|(_, path)| {
+            let file = open(&path).ok()?;
+            let mut cap = Capability::zeroed();
+            ioctl(file.as_raw_fd(), &QUERYCAP, &mut cap).ok()?;
+            // A UVC camera has a second node for metadata. Keep only nodes
+            // that can capture and stream video.
+            let caps = if cap.capabilities & CAP_DEVICE_CAPS != 0 {
+                cap.device_caps
+            } else {
+                cap.capabilities
+            };
+            let wanted = CAP_VIDEO_CAPTURE | CAP_STREAMING;
+            (caps & wanted == wanted).then(|| (text(&cap.card), path))
+        })
+        .collect()
 }
 
 /// Waits until a frame can be dequeued. Returns `Ok(false)` on timeout and

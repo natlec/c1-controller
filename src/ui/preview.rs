@@ -13,8 +13,8 @@ use futures_util::StreamExt;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 
-use crate::convert;
-use crate::v4l2::{self, Pod};
+use super::convert;
+use crate::linux::v4l2::{self, Pod};
 
 /// Frames wider than this are converted at half size.
 const FULL_SIZE_LIMIT: u32 = 1920;

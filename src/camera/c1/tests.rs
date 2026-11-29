@@ -1,6 +1,6 @@
 //! Tests for the C1 backend, driven through the [`Camera`] trait.
 //!
-//! See the notes on hardware tests at the top of `opal/tests.rs`.
+//! See the notes on hardware tests at the top of `src/opal/tests.rs`.
 
 use super::*;
 
@@ -117,10 +117,10 @@ fn unlocks_and_locks_through_the_window_interface() {
         at(),
         camera.video_device()
     );
-    let modes = crate::preview::modes(camera.video_device().unwrap());
+    let modes = crate::ui::preview::modes(camera.video_device().unwrap());
     eprintln!(
         "  modes: {:?}",
-        modes.iter().map(crate::preview::Mode::label).collect::<Vec<_>>()
+        modes.iter().map(crate::ui::preview::Mode::label).collect::<Vec<_>>()
     );
 
     camera.set(AUTO_FOCUS, 0).unwrap();
@@ -322,7 +322,7 @@ fn changes_output_size() {
     let start = Instant::now();
     let at = || start.elapsed().as_secs_f32();
     let offered = |camera: &mut C1Camera| -> Vec<(u32, u32)> {
-        let modes = crate::preview::modes(camera.video_device().unwrap());
+        let modes = crate::ui::preview::modes(camera.video_device().unwrap());
         modes.iter().map(|mode| (mode.width, mode.height)).collect()
     };
     let mut camera = open();
@@ -389,13 +389,12 @@ fn starting_up_takes_over_firmware_a_killed_app_left_running() {
     let path = firmware::path().expect("no home directory");
     let mut image = firmware::load(&path)
         .expect("firmware file missing or not the pinned build");
-    depthai::patch_frame_sizes(&mut image, (1920, 1080));
+    image::patch_frame_sizes(&mut image, (1920, 1080));
     let mut reboots = Reboots::new();
     opal::restore_factory(&mut reboots)
         .expect("the camera is not settled in its factory mode");
-    let device =
-        opal::load_firmware(&mut reboots, &depthai::boot_image(&image))
-            .expect("the firmware did not load");
+    let device = opal::load_firmware(&mut reboots, &image::boot_image(&image))
+        .expect("the firmware did not load");
     let mut session = Session::start(&device, &Settings::default())
         .expect("the pipeline did not start");
     // Start and stop a stream, as normal use would have.
@@ -403,10 +402,10 @@ fn starting_up_takes_over_firmware_a_killed_app_left_running() {
     let began = Instant::now();
     while began.elapsed() < Duration::from_secs(5) {
         session.idle(Duration::from_millis(100)).unwrap();
-        let node = uvc::discover()
+        let node = v4l2::capture_devices()
             .into_iter()
             .find(|(name, _)| name.contains(opal::VIDEO_NAME));
-        stream = stream.or_else(|| uvc::stream(&node?.1).ok());
+        stream = stream.or_else(|| opal::start_stream(&node?.1).ok());
     }
     assert!(stream.expect("no video stream").wait(0).unwrap());
     session.idle(Duration::from_secs(2)).unwrap();
@@ -436,7 +435,7 @@ fn starting_up_takes_over_firmware_a_killed_app_left_running() {
 /// application's preview does. Follows a change of device after `LAG`, which
 /// approximates the window's polling delay.
 struct Viewer {
-    stream: Option<(PathBuf, crate::v4l2::Capture)>,
+    stream: Option<(PathBuf, v4l2::Capture)>,
     /// When the camera's video device was first seen to differ from the one
     /// being streamed.
     changed: Option<Instant>,
@@ -458,7 +457,7 @@ impl Viewer {
                 self.stream = None;
                 self.changed = None;
                 self.stream = device.and_then(|path| {
-                    Some((path.to_path_buf(), uvc::stream(path).ok()?))
+                    Some((path.to_path_buf(), opal::start_stream(path).ok()?))
                 });
             }
         } else {
@@ -935,4 +934,45 @@ fn a_camera_that_restarts_itself_is_started_again() {
     assert_eq!(value(&mut camera, UNLOCK).value, 0);
     drop(camera);
     finish(start);
+}
+
+/// Causes the restart loop, then opens the camera as the application does at
+/// start-up. It has to unlock, and the factory app has to work after it is
+/// closed. This is the recovery path for a camera left in the loop by a killed
+/// application. If the last step fails, power-cycle the camera. Filter:
+/// `starting_the_app_mends`. About 95 s.
+#[test]
+#[ignore = "deliberately puts a connected Opal C1 into a restart loop"]
+fn starting_the_app_mends_a_factory_app_that_keeps_restarting() {
+    let start = Instant::now();
+    let at = || start.elapsed().as_secs_f32();
+    let (_, broken) =
+        opal::tests::break_factory_app(&mut Reboots::new(), start);
+
+    let mut camera = C1Camera::open().unwrap();
+    camera.unlock_at_once();
+    assert!(
+        camera.take_prompt().is_none(),
+        "this test needs the firmware file in place"
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while camera.status().is_some() || camera.video_device().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the app did not get the camera unlocked: {:?}",
+            camera.status()
+        );
+        assert_eq!(camera.take_error(), None);
+        camera.poll();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!("+{:.2} s: the app started up and unlocked it", at());
+    std::thread::sleep(Duration::from_secs(2));
+    drop(camera);
+    finish(start);
+    assert_eq!(
+        broken,
+        Err(NotRestored::Restarting),
+        "this camera does not have the fault"
+    );
 }

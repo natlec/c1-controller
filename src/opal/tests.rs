@@ -12,24 +12,14 @@
 //! `C1_FIRMWARE_LOG=1` prints the firmware's log. `C1_FRAME_DUMP=<dir>`
 //! saves the frames the picture tests measure.
 
-use super::*;
-use crate::camera::{depthai, uvc};
-use crate::v4l2;
 use std::sync::mpsc;
 
-fn device(product: u16, version: u16) -> Device {
-    Device { vendor: VENDOR, product, version, bus: 1, number: 1, speed: 5000 }
-}
-
-#[test]
-fn stages_by_product_and_version() {
-    assert_eq!(stage(&device(0xf63d, 0x0200)), Some(Stage::Factory));
-    assert_eq!(stage(&device(0xf63b, 0x0200)), Some(Stage::Factory));
-    assert_eq!(stage(&device(0xf63b, 0x0320)), Some(Stage::Firmware));
-    assert_eq!(stage(&device(0xf63c, 0x0100)), Some(Stage::Bootloader));
-    assert_eq!(stage(&device(0x2485, 0x0001)), Some(Stage::BootRom));
-    assert_eq!(stage(&device(0x1234, 0x0200)), None);
-}
+use super::session::STREAM_STARTED;
+use super::stage::enter_boot_rom;
+use super::*;
+use crate::linux::usbfs::{self, Device};
+use crate::linux::v4l2;
+use crate::settings::Settings;
 
 /// Sends the reboot request to the factory app and checks that the camera
 /// passes through its bootloader and returns to the factory app unaided.
@@ -94,8 +84,8 @@ fn boot_image(size: (u16, u16)) -> Vec<u8> {
     let path = crate::firmware::path().expect("no home directory");
     let mut firmware = crate::firmware::load(&path)
         .expect("firmware file missing or not the pinned build");
-    depthai::patch_frame_sizes(&mut firmware, size);
-    depthai::boot_image(&firmware)
+    image::patch_frame_sizes(&mut firmware, size);
+    image::boot_image(&firmware)
 }
 
 /// The reboot record for a hardware test.
@@ -130,8 +120,8 @@ fn boot_firmware(reboots: &mut Reboots, start: Instant) -> Device {
     let path = crate::firmware::path().expect("no home directory");
     let mut firmware = crate::firmware::load(&path)
         .expect("firmware file missing or not the pinned build");
-    let patched = depthai::patch_frame_sizes(&mut firmware, (1920, 1080));
-    let image = depthai::boot_image(&firmware);
+    let patched = image::patch_frame_sizes(&mut firmware, (1920, 1080));
+    let image = image::boot_image(&firmware);
     eprintln!(
         "+{:.2} s: firmware verified, {patched} frame sizes patched",
         at()
@@ -158,7 +148,7 @@ impl Video {
     }
 
     fn open_at(width: u32, height: u32) -> Self {
-        let nodes = uvc::discover();
+        let nodes = v4l2::capture_devices();
         let (name, node) = nodes.first().expect("no video node");
         let capture =
             v4l2::Capture::start(node, v4l2::PIX_FMT_NV12, (width, height), 3)
@@ -387,7 +377,7 @@ fn controls_change_the_picture() {
     let worker = Worker::start(session);
     eprintln!("+{:.2} s: pipeline started", at());
     for _ in 0..20 {
-        if !uvc::discover().is_empty() {
+        if !v4l2::capture_devices().is_empty() {
             break;
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -507,34 +497,6 @@ fn idle_settings_apply_when_video_starts() {
     finish(&mut rig.0, start);
 }
 
-#[test]
-fn settings_are_sent_again_twice_after_video_starts() {
-    let start = Instant::now();
-    let after = |milliseconds| start + Duration::from_millis(milliseconds);
-    let mut resend = Resend::default();
-    assert!(
-        !resend.due(after(10_000)),
-        "nothing is due before video has started"
-    );
-
-    resend.video_started(start);
-    assert!(!resend.due(after(799)));
-    assert!(resend.due(after(800)));
-    assert!(!resend.due(after(2499)), "the first is not sent twice");
-    assert!(resend.due(after(2500)));
-    assert!(!resend.due(after(60_000)));
-
-    // A second start before the later re-send is due replaces both.
-    resend.video_started(start);
-    assert!(resend.due(after(1000)));
-    resend.video_started(after(1000));
-    assert!(!resend.due(after(1700)));
-    assert!(resend.due(after(1800)));
-    // If both are overdue, both are sent.
-    assert!(resend.due(after(60_000)));
-    assert!(!resend.due(after(60_000)));
-}
-
 /// Calls `load_firmware` with the camera already in its bootloader, in its boot
 /// ROM, and running firmware with no session. Filter: `every_stage`. About 40
 /// s.
@@ -584,7 +546,7 @@ fn firmware_loads_from_every_stage() {
 /// Puts the camera into the restart loop described at `hand_back`: streams
 /// video, stops it, waits, then reboots the firmware without a stream running.
 /// Returns the boot image and the result of waiting for the factory app.
-fn break_factory_app(
+pub(crate) fn break_factory_app(
     reboots: &mut Reboots,
     start: Instant,
 ) -> (Vec<u8>, Result<Device, NotRestored>) {
@@ -634,48 +596,6 @@ fn firmware_restarted_after_video_stops_breaks_the_factory_app_until_repaired()
     );
 }
 
-/// Causes the restart loop, then opens the camera as the application does at
-/// start-up. It has to unlock, and the factory app has to work after it is
-/// closed. This is the recovery path for a camera left in the loop by a killed
-/// application. If the last step fails, power-cycle the camera. Filter:
-/// `starting_the_app_mends`. About 95 s.
-#[test]
-#[ignore = "deliberately puts a connected Opal C1 into a restart loop"]
-fn starting_the_app_mends_a_factory_app_that_keeps_restarting() {
-    use crate::camera::Camera;
-    let start = Instant::now();
-    let at = || start.elapsed().as_secs_f32();
-    let mut rig = Rig::default();
-    let (_, broken) = break_factory_app(&mut rig.0, start);
-
-    let mut camera = crate::camera::c1::C1Camera::open().unwrap();
-    camera.unlock_at_once();
-    assert!(
-        camera.take_prompt().is_none(),
-        "this test needs the firmware file in place"
-    );
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while camera.status().is_some() || camera.video_device().is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "the app did not get the camera unlocked: {:?}",
-            camera.status()
-        );
-        assert_eq!(camera.take_error(), None);
-        camera.poll();
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    eprintln!("+{:.2} s: the app started up and unlocked it", at());
-    std::thread::sleep(Duration::from_secs(2));
-    drop(camera);
-    finish(&mut rig.0, start);
-    assert_eq!(
-        broken,
-        Err(NotRestored::Restarting),
-        "this camera does not have the fault"
-    );
-}
-
 /// Loads the firmware once per output size and checks that video arrives at
 /// that size, at 30 fps, with no corrupt frames. Filter: `every_output_size`.
 /// About 90 s.
@@ -692,8 +612,8 @@ fn every_output_size_streams_at_full_rate() {
         [(3840u16, 2160u16), (2560, 1440), (1920, 1080), (1280, 720)]
     {
         let mut patched = firmware.clone();
-        let entries = depthai::patch_frame_sizes(&mut patched, (width, height));
-        let running = load_firmware(&mut rig.0, &depthai::boot_image(&patched))
+        let entries = image::patch_frame_sizes(&mut patched, (width, height));
+        let running = load_firmware(&mut rig.0, &image::boot_image(&patched))
             .expect("load");
         let speed = std::fs::read_to_string(format!(
             "/sys/bus/usb/devices/{}-1/speed",
@@ -713,7 +633,7 @@ fn every_output_size_streams_at_full_rate() {
         };
         let worker = Worker::start(session);
         for _ in 0..20 {
-            if !uvc::discover().is_empty() {
+            if !v4l2::capture_devices().is_empty() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(250));
@@ -772,11 +692,6 @@ fn every_output_size_streams_at_full_rate() {
     finish(&mut rig.0, start);
 }
 
-/// The OS error code a failed `retrying` ended with.
-fn code(outcome: Result<(), Error>) -> Option<i32> {
-    outcome.unwrap_err().os().and_then(io::Error::raw_os_error)
-}
-
 fn error(code: i32) -> Error {
     Error::Usb(io::Error::from_raw_os_error(code))
 }
@@ -831,69 +746,6 @@ fn a_missing_permission_and_a_disconnection_are_recognized() {
 }
 
 #[test]
-fn a_refusal_or_three_is_ridden_out() {
-    let mut attempts = 0;
-    let outcome = retrying(
-        Duration::from_secs(5),
-        || true,
-        || {
-            attempts += 1;
-            if attempts <= 3 {
-                Err(error(libc::ESHUTDOWN))
-            } else {
-                Ok(attempts)
-            }
-        },
-    );
-    assert_eq!(outcome.unwrap(), 4);
-}
-
-#[test]
-fn a_lasting_failure_is_not_tried_again() {
-    let mut attempts = 0;
-    let outcome: Result<(), Error> = retrying(
-        Duration::from_secs(5),
-        || true,
-        || {
-            attempts += 1;
-            Err(error(libc::EINVAL))
-        },
-    );
-    assert_eq!((code(outcome), attempts), (Some(libc::EINVAL), 1));
-}
-
-#[test]
-fn trying_stops_when_time_is_up_or_the_device_has_gone() {
-    let began = Instant::now();
-    let mut attempts = 0;
-    let outcome: Result<(), Error> = retrying(
-        Duration::from_millis(350),
-        || true,
-        || {
-            attempts += 1;
-            Err(error(libc::ESHUTDOWN))
-        },
-    );
-    // The underlying error is returned, not a generic timeout.
-    assert_eq!(code(outcome), Some(libc::ESHUTDOWN));
-    assert!((3..=5).contains(&attempts), "{attempts} attempts");
-    assert!(began.elapsed() < Duration::from_secs(1));
-
-    let mut attempts = 0;
-    let mut present = 2;
-    let gone = || {
-        present -= 1;
-        present > 0
-    };
-    let outcome: Result<(), Error> =
-        retrying(Duration::from_secs(5), gone, || {
-            attempts += 1;
-            Err(error(libc::ENODEV))
-        });
-    assert_eq!((code(outcome), attempts), (Some(libc::ENODEV), 2));
-}
-
-#[test]
 fn the_step_is_named_and_the_cause_kept() {
     let named = Error::Connect(Box::new(error(libc::ESHUTDOWN)));
     let text = crate::error::chain(&named);
@@ -905,66 +757,6 @@ fn the_step_is_named_and_the_cause_kept() {
     assert_eq!(
         crate::error::chain(&Error::Link(xlink::Error::TimedOut)),
         "the device did not answer in time"
-    );
-}
-
-fn entry(stage: Stage, bus: u32, number: u32) -> (Stage, Device) {
-    let product = match stage {
-        Stage::Factory => 0xf63d,
-        Stage::Firmware => 0xf63b,
-        Stage::Bootloader => 0xf63c,
-        Stage::BootRom => 0x2485,
-    };
-    let device = Device { bus, number, ..device(product, 0x0320) };
-    (stage, device)
-}
-
-/// The kernel can keep listing a device after the camera has restarted as
-/// another. `pick` has to choose the current one.
-#[test]
-fn a_stale_entry_is_not_mistaken_for_the_camera() {
-    let factory = entry(Stage::Factory, 8, 5);
-    let bootloader = entry(Stage::Bootloader, 7, 9);
-    let rom = entry(Stage::BootRom, 7, 10);
-    let firmware = entry(Stage::Firmware, 8, 6);
-    let old_firmware = entry(Stage::Firmware, 8, 4);
-
-    let none = |_: &Device| false;
-    assert_eq!(pick(vec![], none), None);
-    assert_eq!(pick(vec![factory.clone()], none), Some(factory.clone()));
-    // A bootloader or boot ROM entry wins over a factory or firmware entry.
-    for order in [
-        vec![factory.clone(), bootloader.clone()],
-        vec![bootloader.clone(), factory.clone()],
-    ] {
-        assert_eq!(pick(order, none), Some(bootloader.clone()));
-    }
-    assert_eq!(
-        pick(vec![old_firmware.clone(), bootloader.clone(), rom.clone()], none),
-        Some(rom.clone())
-    );
-    // New firmware next to the stale entry of the device it replaced.
-    for order in [
-        vec![old_firmware.clone(), firmware.clone()],
-        vec![firmware.clone(), old_firmware.clone()],
-    ] {
-        assert_eq!(
-            pick(order, |device| *device == old_firmware.1),
-            Some(firmware.clone())
-        );
-    }
-    // The factory app next to the stale entry of the firmware it was handed
-    // back from.
-    assert_eq!(
-        pick(vec![firmware.clone(), factory.clone()], |device| {
-            *device == firmware.1
-        }),
-        Some(factory.clone())
-    );
-    // Only entries the caller has already dealt with.
-    assert_eq!(
-        pick(vec![factory.clone()], |device| *device == factory.1),
-        None
     );
 }
 
@@ -1088,26 +880,6 @@ fn soak_streaming_never_loses_the_camera() {
     );
 }
 
-/// A device is sent one request and then skipped, until the record expires.
-#[test]
-fn a_device_is_told_to_restart_only_once() {
-    let start = Instant::now();
-    let later = |seconds| start + Duration::from_secs(seconds);
-    let (first, second) =
-        (entry(Stage::Firmware, 8, 6).1, entry(Stage::Firmware, 8, 7).1);
-    let mut reboots = Reboots::new();
-    assert!(!reboots.sent(&first, start));
-    assert!(reboots.note(&first, start));
-    assert!(reboots.sent(&first, later(1)));
-    assert!(!reboots.note(&first, later(1)), "the same device a second later");
-    assert!(!reboots.sent(&second, later(1)));
-    assert!(reboots.note(&second, later(1)), "another device");
-    // Entries expire, because device numbers are eventually reused.
-    assert!(!reboots.sent(&first, later(31)));
-    assert!(reboots.note(&first, later(31)));
-    assert_eq!(reboots.0.len(), 1);
-}
-
 /// A recovery tool, not a check. Runs `repair` on the camera in whatever state
 /// it is in, which fixes a factory app stuck in the restart loop. Filter:
 /// `mend_the_camera`. About 20 s.
@@ -1117,9 +889,9 @@ fn mend_the_camera() {
     let path = crate::firmware::path().expect("no home directory");
     let mut firmware = crate::firmware::load(&path)
         .expect("firmware file missing or not the pinned build");
-    depthai::patch_frame_sizes(&mut firmware, (1920, 1080));
+    image::patch_frame_sizes(&mut firmware, (1920, 1080));
     let before = find().map(|(stage, _)| stage);
-    let mended = repair(&mut Reboots::new(), &depthai::boot_image(&firmware));
+    let mended = repair(&mut Reboots::new(), &image::boot_image(&firmware));
     eprintln!("was {before:?}; now {mended:x?}");
     mended.expect("the camera was not mended; unplug it and plug it back in");
 }

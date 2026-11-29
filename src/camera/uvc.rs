@@ -7,50 +7,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use super::{Camera, Control, Error, Group, Kind};
-use crate::v4l2::{self, Pod};
-
-/// Lists video capture devices as `(name, path)`, in device-number order.
-pub fn discover() -> Vec<(String, PathBuf)> {
-    let Ok(dir) = std::fs::read_dir("/dev") else {
-        return Vec::new();
-    };
-    let mut nodes: Vec<(u32, PathBuf)> = dir
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let number = name.to_str()?.strip_prefix("video")?.parse().ok()?;
-            Some((number, entry.path()))
-        })
-        .collect();
-    nodes.sort();
-
-    nodes
-        .into_iter()
-        .filter_map(|(_, path)| {
-            let file = v4l2::open(&path).ok()?;
-            let mut cap = v4l2::Capability::zeroed();
-            v4l2::ioctl(file.as_raw_fd(), &v4l2::QUERYCAP, &mut cap).ok()?;
-            // A UVC camera has a second node for metadata. Keep only nodes that
-            // can capture and stream video.
-            let caps = if cap.capabilities & v4l2::CAP_DEVICE_CAPS != 0 {
-                cap.device_caps
-            } else {
-                cap.capabilities
-            };
-            let wanted = v4l2::CAP_VIDEO_CAPTURE | v4l2::CAP_STREAMING;
-            (caps & wanted == wanted).then(|| (v4l2::text(&cap.card), path))
-        })
-        .collect()
-}
-
-/// Starts a video stream for when the camera needs to be streaming but
-/// nothing displays the result (see `opal::hand_back`): NV12 at 1080p, or
-/// the nearest size the camera offers.
-///
-/// Fails with `EBUSY` if another process is already streaming.
-pub fn stream(path: &Path) -> io::Result<v4l2::Capture> {
-    v4l2::Capture::start(path, v4l2::PIX_FMT_NV12, (1920, 1080), 2)
-}
+use crate::linux::v4l2::{self, Pod};
 
 /// `V4L2_CID_EXPOSURE_AUTO`, its value for automatic exposure, and
 /// `V4L2_CID_GAIN`.

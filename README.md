@@ -121,7 +121,7 @@ disappears every few seconds), unlock and lock it once in the application.
 From the development container, `cargo test -- --ignored mend_the_camera`
 does the same. Power-cycling the camera also clears it. This state is caused
 by rebooting the DepthAI firmware at a bad moment; see `hand_back` in
-`src/camera/opal.rs`.
+`src/opal/hand_back.rs`.
 
 "No permission to use its USB channel" means the udev rule above is missing
 or the camera was not replugged after installing it.
@@ -157,7 +157,7 @@ so run them one at a time by name:
 cargo test -- --ignored --nocapture through_the_window
 ```
 
-`src/camera/opal/tests.rs` and `src/camera/c1/tests.rs` list them. Two are
+`src/opal/tests.rs` and `src/camera/c1/tests.rs` list them. Two are
 useful as tools:
 
 - `soak` loads the firmware and streams video repeatedly (`C1_SOAK_ROUNDS`
@@ -169,22 +169,38 @@ useful as tools:
 
 ## Source layout
 
+The crate has four layers. Each depends only on the ones listed before it.
+
 | Path | Contents |
 |---|---|
-| `src/window.rs` | The window. Built from the `Camera` trait and nothing else. |
-| `src/tray.rs` | The status icon. |
-| `src/preview.rs`, `src/convert.rs` | Capture thread; NV12 and YUYV to RGB conversion. |
-| `src/camera.rs` | The `Camera` trait and `Control` type. |
+| `src/linux/` | Kernel interfaces. All `unsafe` code is here. |
+| `src/linux/usbfs.rs` | USB device access, for the camera's vendor interface. |
+| `src/linux/v4l2.rs` | Video devices: enumeration, controls and the capture stream. |
+| `src/opal.rs` | The Opal C1's vendor USB interface. Holds its error type and what the parts below share. |
+| `src/opal/stage.rs` | Boot stages: finding the camera and loading firmware into it. |
+| `src/opal/session.rs` | The session with running firmware. |
+| `src/opal/hand_back.rs` | Returning the camera to its factory firmware, and repairing one that keeps restarting. |
+| `src/opal/xlink.rs` | XLink, the protocol the bootloader and firmware speak over USB. |
+| `src/opal/image.rs`, `pipeline.rs`, `rpc.rs`, `libnop.rs`, `control.rs` | Encoders for the boot image, pipeline schema, RPC requests and control messages. Each is tested against reference bytes. |
+| `src/camera.rs` | The `Camera` trait and `Control` type the window is built from. |
 | `src/camera/uvc.rs` | Backend for UVC webcams, over V4L2 controls. |
-| `src/camera/c1.rs` | Backend for the Opal C1: UVC controls plus unlocking, with a worker thread for the vendor USB interface. |
-| `src/camera/opal.rs` | The C1's boot stages, firmware loading, and the session with running firmware. |
-| `src/camera/xlink.rs` | XLink, the protocol the bootloader and firmware speak over USB. |
-| `src/camera/depthai.rs`, `pipeline.rs`, `rpc.rs`, `nop.rs`, `control.rs` | Encoders for the boot image, pipeline schema, RPC requests and control messages. Each is tested against reference bytes. |
+| `src/camera/c1.rs` | Backend for the Opal C1: UVC controls plus unlocking, with a worker thread that drives `opal`. |
 | `src/camera/demo.rs` | Fake camera for UI work. |
+| `src/ui/window.rs` | The window. Built from the `Camera` trait and nothing else. |
+| `src/ui/tray.rs` | The status icon. |
+| `src/ui/preview.rs`, `convert.rs` | Capture thread; NV12 and YUYV to RGB conversion. |
+
+Used by more than one layer:
+
+| Path | Contents |
+|---|---|
 | `src/firmware.rs` | Firmware download and verification. |
 | `src/settings.rs` | Saved settings. |
 | `src/error.rs` | Formats an error with its causes. |
-| `src/v4l2.rs`, `src/usbfs.rs` | Kernel interfaces, including the capture stream the preview uses. All `unsafe` code is in these two files. |
+
+Tests sit beside the code they test: in a `tests` module at the end of the
+file, or in `<module>/tests.rs` where they are long. Reference data for the
+encoders is in `src/opal/fixtures/`.
 
 To add a backend, implement `Camera` in a new module under `src/camera/` and
 add a `Source` variant in `src/camera.rs` for `discover()` and `open()`.

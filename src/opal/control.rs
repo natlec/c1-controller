@@ -6,7 +6,7 @@
 //! firmware silently ignores a malformed message, so do not change the encoding
 //! without a reference to test against.
 
-use super::nop::{structure, uint};
+use super::libnop::{structure, uint};
 use crate::settings::{Settings, WHITE_BALANCE_MAX, WHITE_BALANCE_MIN};
 
 // Bit positions in `RawCameraControl::cmdMask`.

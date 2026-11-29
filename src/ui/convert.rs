@@ -1,7 +1,7 @@
 //! Conversion from the camera's YCbCr pixel formats to packed RGB, for the
 //! preview.
 
-use crate::v4l2;
+use crate::linux::v4l2;
 
 const SHIFT: i32 = 14;
 

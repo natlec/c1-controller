@@ -8,9 +8,9 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 
+use super::preview::{self, Event, Mode, Preview};
+use super::tray::{self, Tray};
 use crate::camera::{self, Camera, CameraInfo, Control, Group, Kind};
-use crate::preview::{self, Event, Mode, Preview};
-use crate::tray::{self, Tray};
 use futures_channel::mpsc;
 use futures_util::StreamExt;
 

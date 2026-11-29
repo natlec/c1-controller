@@ -1,23 +1,19 @@
 //! The interface between the UI and a camera.
 //!
 //! The window is built from the [`Control`] list a [`Camera`] returns and knows
-//! nothing else about the hardware. A new backend is a module here that
-//! implements [`Camera`], plus a [`Source`] variant handled by [`discover`] and
-//! [`open`].
+//! nothing else about the hardware. A new backend is a module under `camera/`
+//! that implements [`Camera`], plus a [`Source`] variant handled by
+//! [`discover`] and [`open`]. The C1 backend drives the camera through
+//! [`crate::opal`].
 
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::linux::v4l2;
+
 mod c1;
-mod control;
 mod demo;
-mod depthai;
-mod nop;
-mod opal;
-mod pipeline;
-mod rpc;
 mod uvc;
-mod xlink;
 
 /// The section of the window a control is shown in. Sections appear in
 /// declaration order.
@@ -241,7 +237,7 @@ pub fn discover() -> Vec<CameraInfo> {
     if opal {
         found.push(CameraInfo { name: c1::NAME.into(), source: Source::Opal });
     }
-    let webcams = uvc::discover()
+    let webcams = v4l2::capture_devices()
         .into_iter()
         .filter(|(name, _)| !(opal && name.contains(c1::NAME)));
     found.extend(

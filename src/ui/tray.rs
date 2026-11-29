@@ -30,7 +30,7 @@ impl Icon {
 
 impl ksni::Tray for Icon {
     fn id(&self) -> String {
-        crate::window::APP_ID.into()
+        super::APP_ID.into()
     }
 
     fn title(&self) -> String {

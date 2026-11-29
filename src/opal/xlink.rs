@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::time::{Duration, Instant};
 
-use crate::usbfs::Pipe;
+use crate::linux::usbfs::Pipe;
 
 /// The transfer-oriented channel a [`Link`] runs over.
 pub trait Transport {

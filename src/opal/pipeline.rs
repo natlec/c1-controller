@@ -6,7 +6,7 @@
 //! the encoded request with a fixture generated from DepthAI's own headers. The
 //! firmware rejects or silently misinterprets anything else.
 
-use super::nop;
+use super::libnop;
 use super::rpc::{self, Value};
 
 /// Properties of the `ColorCamera` node.
@@ -178,10 +178,10 @@ fn connection(from: i64, output: &str, to: i64, input: &str) -> Value {
 
 fn input_properties(stream: &str, max_size: u32) -> Vec<u8> {
     let mut out = Vec::new();
-    nop::structure(&mut out, 3);
-    nop::string(&mut out, stream);
-    nop::uint(&mut out, max_size.into());
-    nop::uint(&mut out, 8); // frames kept
+    libnop::structure(&mut out, 3);
+    libnop::string(&mut out, stream);
+    libnop::uint(&mut out, max_size.into());
+    libnop::uint(&mut out, 8); // frames kept
     out
 }
 
@@ -190,43 +190,43 @@ fn input_properties(stream: &str, max_size: u32) -> Vec<u8> {
 fn uvc_properties(status_light: bool) -> Vec<u8> {
     const PINS: [i64; 3] = [58, 37, 34];
     let mut out = Vec::new();
-    nop::structure(&mut out, 3);
+    libnop::structure(&mut out, 3);
     for level in [0, 1, 0] {
         let levels = PINS.map(|pin| (pin, level));
-        nop::int_map(&mut out, if status_light { &levels } else { &[] });
+        libnop::int_map(&mut out, if status_light { &levels } else { &[] });
     }
     out
 }
 
 fn camera_properties(camera: &Camera) -> Vec<u8> {
     let mut out = Vec::new();
-    nop::structure(&mut out, 24);
+    libnop::structure(&mut out, 24);
     out.extend_from_slice(&camera.initial_control);
-    nop::sint(&mut out, camera.board_socket.into());
-    nop::sint(&mut out, camera.orientation.into());
-    nop::sint(&mut out, 0); // colour order BGR
-    nop::boolean(&mut out, camera.interleaved);
-    nop::boolean(&mut out, false); // 16-bit float output
-    nop::uint(&mut out, 300); // preview height
-    nop::uint(&mut out, 300); // preview width
-    nop::sint(&mut out, camera.video_size.0.into());
-    nop::sint(&mut out, camera.video_size.1.into());
-    nop::sint(&mut out, -1); // still width
-    nop::sint(&mut out, -1); // still height
-    nop::sint(&mut out, camera.resolution.into());
+    libnop::sint(&mut out, camera.board_socket.into());
+    libnop::sint(&mut out, camera.orientation.into());
+    libnop::sint(&mut out, 0); // colour order BGR
+    libnop::boolean(&mut out, camera.interleaved);
+    libnop::boolean(&mut out, false); // 16-bit float output
+    libnop::uint(&mut out, 300); // preview height
+    libnop::uint(&mut out, 300); // preview width
+    libnop::sint(&mut out, camera.video_size.0.into());
+    libnop::sint(&mut out, camera.video_size.1.into());
+    libnop::sint(&mut out, -1); // still width
+    libnop::sint(&mut out, -1); // still height
+    libnop::sint(&mut out, camera.resolution.into());
     // Frames per second. 30 is the maximum for the 4K sensor mode.
-    nop::float(&mut out, 30.0);
-    nop::float(&mut out, -1.0); // sensor crop x: centred
-    nop::float(&mut out, -1.0); // sensor crop y: centred
-    nop::boolean(&mut out, true); // preview keeps aspect ratio
-    nop::boolean(&mut out, false); // raw stream metadata only
-    nop::boolean(&mut out, false); // raw phase-detect windows
+    libnop::float(&mut out, 30.0);
+    libnop::float(&mut out, -1.0); // sensor crop x: centred
+    libnop::float(&mut out, -1.0); // sensor crop y: centred
+    libnop::boolean(&mut out, true); // preview keeps aspect ratio
+    libnop::boolean(&mut out, false); // raw stream metadata only
+    libnop::boolean(&mut out, false); // raw phase-detect windows
     for _ in 0..4 {
-        nop::uint(&mut out, 0); // phase-detect offsets and window
+        libnop::uint(&mut out, 0); // phase-detect offsets and window
     }
-    nop::structure(&mut out, 4);
+    libnop::structure(&mut out, 4);
     for part in camera.isp_scale {
-        nop::sint(&mut out, part.into());
+        libnop::sint(&mut out, part.into());
     }
     out
 }
@@ -234,7 +234,7 @@ fn camera_properties(camera: &Camera) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::camera::control;
+    use crate::opal::control;
 
     /// DepthAI's untouched defaults, which the fixture was made from.
     #[test]
@@ -252,7 +252,8 @@ mod tests {
             xlink_chunk_size: -1,
         };
         let request = schema_request(&defaults);
-        let expected = include_bytes!("fixtures/setPipelineSchema_request.bin");
+        let expected =
+            include_bytes!("fixtures/set_pipeline_schema_request.bin");
         let differs = request.iter().zip(expected).position(|(a, b)| a != b);
         assert_eq!((differs, request.len()), (None, expected.len()));
     }
