@@ -6,7 +6,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-use super::{Camera, Control, Group, Kind};
+use super::{Camera, Control, Error, Group, Kind};
 use crate::v4l2::{self, Pod};
 
 /// Lists video capture devices as `(name, path)`, in device-number order.
@@ -43,68 +43,13 @@ pub fn discover() -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-/// A running video stream whose frames are discarded.
+/// Starts a video stream for when the camera needs to be streaming but
+/// nothing displays the result (see `opal::hand_back`): NV12 at 1080p, or
+/// the nearest size the camera offers.
 ///
-/// Used when the camera needs to be streaming but nothing displays the result
-/// (see `opal::hand_back`). Dropping it stops the stream.
-pub struct Stream {
-    file: File,
-    _buffers: Vec<v4l2::Mapping>,
-}
-
-impl Stream {
-    /// Starts streaming NV12 at 1080p, or the nearest size the camera offers.
-    /// Fails with `EBUSY` if another process is already streaming.
-    pub fn start(path: &Path) -> io::Result<Self> {
-        let file = v4l2::open(path)?;
-        let fd = file.as_raw_fd();
-        let mut pix = v4l2::PixFormat::zeroed();
-        (pix.width, pix.height, pix.pixelformat) =
-            (1920, 1080, v4l2::PIX_FMT_NV12);
-        v4l2::ioctl(fd, &v4l2::S_FMT, &mut v4l2::Format::capture(pix))?;
-
-        let mut request = v4l2::RequestBuffers::zeroed();
-        (request.count, request.type_, request.memory) =
-            (2, v4l2::BUF_TYPE_VIDEO_CAPTURE, v4l2::MEMORY_MMAP);
-        v4l2::ioctl(fd, &v4l2::REQBUFS, &mut request)?;
-        let mut buffers = Vec::new();
-        for index in 0..request.count {
-            let mut buffer = v4l2::Buffer::mmap_capture(index);
-            v4l2::ioctl(fd, &v4l2::QUERYBUF, &mut buffer)?;
-            buffers.push(v4l2::Mapping::new(
-                &file,
-                buffer.offset(),
-                buffer.length as usize,
-            )?);
-            v4l2::ioctl(fd, &v4l2::QBUF, &mut buffer)?;
-        }
-        let mut stream = v4l2::BUF_TYPE_VIDEO_CAPTURE as i32;
-        v4l2::ioctl(fd, &v4l2::STREAMON, &mut stream)?;
-        Ok(Self { file, _buffers: buffers })
-    }
-
-    /// Dequeues one frame and requeues its buffer. Returns false if no frame
-    /// was ready.
-    #[cfg(test)]
-    pub fn skip_frame(&self) -> bool {
-        let mut buffer = v4l2::Buffer::mmap_capture(0);
-        let fd = self.file.as_raw_fd();
-        v4l2::ioctl(fd, &v4l2::DQBUF, &mut buffer).is_ok()
-            && v4l2::ioctl(fd, &v4l2::QBUF, &mut buffer).is_ok()
-    }
-
-    /// Returns whether a frame is ready to dequeue.
-    pub fn has_frame(&self) -> bool {
-        v4l2::wait_readable(self.file.as_raw_fd(), 0).unwrap_or(false)
-    }
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        let mut stream = v4l2::BUF_TYPE_VIDEO_CAPTURE as i32;
-        let _ =
-            v4l2::ioctl(self.file.as_raw_fd(), &v4l2::STREAMOFF, &mut stream);
-    }
+/// Fails with `EBUSY` if another process is already streaming.
+pub fn stream(path: &Path) -> io::Result<v4l2::Capture> {
+    v4l2::Capture::start(path, v4l2::PIX_FMT_NV12, (1920, 1080), 2)
 }
 
 /// `V4L2_CID_EXPOSURE_AUTO`, its value for automatic exposure, and
@@ -139,7 +84,7 @@ impl UvcCamera {
 }
 
 impl Camera for UvcCamera {
-    fn controls(&mut self) -> io::Result<Vec<Control>> {
+    fn controls(&mut self) -> Result<Vec<Control>, Error> {
         let fd = self.file.as_raw_fd();
         let mut out = Vec::new();
         let mut id = 0;
@@ -150,7 +95,7 @@ impl Camera for UvcCamera {
                 Ok(()) => {}
                 // `EINVAL` marks the end of the control list.
                 Err(e) if e.raw_os_error() == Some(libc::EINVAL) => break,
-                Err(e) if out.is_empty() => return Err(e),
+                Err(e) if out.is_empty() => return Err(e.into()),
                 Err(_) => break,
             }
             id = q.id;
@@ -204,11 +149,10 @@ impl Camera for UvcCamera {
         Ok(out)
     }
 
-    fn set(&mut self, id: u32, value: i64) -> io::Result<()> {
-        let value = i32::try_from(value)
-            .map_err(|_| io::Error::from_raw_os_error(libc::ERANGE))?;
+    fn set(&mut self, id: u32, value: i64) -> Result<(), Error> {
+        let value = i32::try_from(value).map_err(|_| Error::OutOfRange)?;
         let mut c = v4l2::Control { id, value };
-        v4l2::ioctl(self.file.as_raw_fd(), &v4l2::S_CTRL, &mut c)
+        Ok(v4l2::ioctl(self.file.as_raw_fd(), &v4l2::S_CTRL, &mut c)?)
     }
 
     fn video_device(&self) -> Option<&Path> {

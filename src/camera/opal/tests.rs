@@ -14,8 +14,7 @@
 
 use super::*;
 use crate::camera::{depthai, uvc};
-use crate::v4l2::{self, Pod};
-use std::os::fd::AsRawFd;
+use crate::v4l2;
 use std::sync::mpsc;
 
 fn device(product: u16, version: u16) -> Device {
@@ -47,7 +46,7 @@ fn factory_app_reboots_to_bootloader_and_back() {
     );
 
     let start = Instant::now();
-    let request = reboot_to_bootloader(&camera);
+    let request = reboot_to_bootloader(&mut Reboots::new(), &camera);
     eprintln!(
         "+{:.2} s: reboot request: {request:?}",
         start.elapsed().as_secs_f32()
@@ -99,21 +98,24 @@ fn boot_image(size: (u16, u16)) -> Vec<u8> {
     depthai::boot_image(&firmware)
 }
 
-/// Hands the camera back when dropped if it is running the firmware, so a test
-/// that panics does not leave it there.
-struct Restore;
+/// The reboot record for a hardware test.
+///
+/// When dropped it hands the camera back if it is running the firmware, so a
+/// test that panics does not leave it there.
+#[derive(Default)]
+struct Rig(Reboots);
 
-impl Drop for Restore {
+impl Drop for Rig {
     fn drop(&mut self) {
-        leave_firmware();
+        leave_firmware(&mut self.0);
     }
 }
 
 /// Ends a hardware test: the camera has to return to its factory app and stay
 /// on the bus. Checking only that it appears would miss the restart loop
 /// described at `hand_back`.
-fn finish(start: Instant) {
-    let restored = restore_factory();
+fn finish(reboots: &mut Reboots, start: Instant) {
+    let restored = restore_factory(reboots);
     eprintln!(
         "+{:.2} s: factory app: {restored:x?}",
         start.elapsed().as_secs_f32()
@@ -123,7 +125,7 @@ fn finish(start: Instant) {
 
 /// Loads the firmware at 1080p into a camera that is settled in its factory
 /// app.
-fn boot_firmware(start: Instant) -> Device {
+fn boot_firmware(reboots: &mut Reboots, start: Instant) -> Device {
     let at = || start.elapsed().as_secs_f32();
     let path = crate::firmware::path().expect("no home directory");
     let mut firmware = crate::firmware::load(&path)
@@ -134,16 +136,17 @@ fn boot_firmware(start: Instant) -> Device {
         "+{:.2} s: firmware verified, {patched} frame sizes patched",
         at()
     );
-    restore_factory().expect("the camera is not settled in its factory mode");
-    let running = load_firmware(&image).expect("the firmware did not load");
+    restore_factory(reboots)
+        .expect("the camera is not settled in its factory mode");
+    let running =
+        load_firmware(reboots, &image).expect("the firmware did not load");
     eprintln!("+{:.2} s: {running:x?}", at());
     running
 }
 
 /// A capture stream on the camera's video device.
 struct Video {
-    file: std::fs::File,
-    buffers: Vec<v4l2::Mapping>,
+    capture: v4l2::Capture,
     width: usize,
     height: usize,
     stride: usize,
@@ -157,14 +160,10 @@ impl Video {
     fn open_at(width: u32, height: u32) -> Self {
         let nodes = uvc::discover();
         let (name, node) = nodes.first().expect("no video node");
-        let file = v4l2::open(node).expect("could not open the video node");
-        let fd = file.as_raw_fd();
-        let mut pix = v4l2::PixFormat::zeroed();
-        (pix.width, pix.height, pix.pixelformat) =
-            (width, height, v4l2::PIX_FMT_NV12);
-        let mut format = v4l2::Format::capture(pix);
-        v4l2::ioctl(fd, &v4l2::S_FMT, &mut format).expect("format refused");
-        let pix = format.pix();
+        let capture =
+            v4l2::Capture::start(node, v4l2::PIX_FMT_NV12, (width, height), 3)
+                .expect("stream did not start");
+        let pix = capture.format();
         assert_eq!(pix.pixelformat, v4l2::PIX_FMT_NV12);
         eprintln!(
             "  {name} at {}: {} x {}",
@@ -172,80 +171,44 @@ impl Video {
             pix.width,
             pix.height
         );
-        let mut request = v4l2::RequestBuffers::zeroed();
-        (request.count, request.type_, request.memory) =
-            (3, v4l2::BUF_TYPE_VIDEO_CAPTURE, v4l2::MEMORY_MMAP);
-        v4l2::ioctl(fd, &v4l2::REQBUFS, &mut request).expect("no buffers");
-        let mut buffers = Vec::new();
-        for index in 0..request.count {
-            let mut buffer = v4l2::Buffer::mmap_capture(index);
-            v4l2::ioctl(fd, &v4l2::QUERYBUF, &mut buffer).unwrap();
-            buffers.push(
-                v4l2::Mapping::new(
-                    &file,
-                    buffer.offset(),
-                    buffer.length as usize,
-                )
-                .unwrap(),
-            );
-            v4l2::ioctl(fd, &v4l2::QBUF, &mut buffer).unwrap();
-        }
-        let mut stream = v4l2::BUF_TYPE_VIDEO_CAPTURE as i32;
-        v4l2::ioctl(fd, &v4l2::STREAMON, &mut stream)
-            .expect("stream did not start");
         Self {
-            file,
-            buffers,
+            capture,
             width: pix.width as usize,
             height: pix.height as usize,
             stride: pix.bytesperline as usize,
         }
     }
 
-    /// Dequeues the next frame without copying it. Returns `Some(false)` if the
-    /// driver flagged it as corrupt, and `None` if none arrived within 100 ms.
+    /// The size of a complete frame, in bytes.
+    fn frame_size(&self) -> usize {
+        self.stride * self.height * 3 / 2
+    }
+
+    /// Dequeues the next frame without copying it. Returns `Some(false)` if it
+    /// is corrupt or short, and `None` if none arrived within 100 ms.
     fn count_frame(&mut self) -> Option<bool> {
-        let fd = self.file.as_raw_fd();
-        if !v4l2::wait_readable(fd, 100).expect("video node failed") {
+        if !self.capture.wait(100).expect("video node failed") {
             return None;
         }
-        let mut buffer = v4l2::Buffer::mmap_capture(0);
-        v4l2::ioctl(fd, &v4l2::DQBUF, &mut buffer).ok()?;
-        let full =
-            buffer.bytesused as usize >= self.stride * self.height * 3 / 2;
-        let good = buffer.flags & v4l2::BUF_FLAG_ERROR == 0 && full;
-        v4l2::ioctl(fd, &v4l2::QBUF, &mut buffer).unwrap();
-        Some(good)
+        let full = self.frame_size();
+        let good = |data: Option<&[u8]>| data.is_some_and(|d| d.len() >= full);
+        self.capture.frame(good).ok().flatten()
     }
 
     /// Returns the next good frame, or `None` if none arrives within 100 ms.
     fn frame(&mut self) -> Option<Picture> {
-        let fd = self.file.as_raw_fd();
-        if !v4l2::wait_readable(fd, 100).expect("video node failed") {
+        if !self.capture.wait(100).expect("video node failed") {
             return None;
         }
-        let mut buffer = v4l2::Buffer::mmap_capture(0);
-        v4l2::ioctl(fd, &v4l2::DQBUF, &mut buffer).ok()?;
-        let data = self.buffers[buffer.index as usize]
-            .bytes(buffer.bytesused as usize);
-        let complete = data.len() >= self.stride * self.height * 3 / 2;
-        let picture = (buffer.flags & v4l2::BUF_FLAG_ERROR == 0 && complete)
-            .then(|| {
-                let rows = data.chunks(self.stride).take(self.height * 3 / 2);
-                let nv12 =
-                    rows.flat_map(|row| &row[..self.width]).copied().collect();
-                Picture { nv12, width: self.width, height: self.height }
-            });
-        v4l2::ioctl(fd, &v4l2::QBUF, &mut buffer).unwrap();
-        picture
-    }
-}
-
-impl Drop for Video {
-    fn drop(&mut self) {
-        let mut stream = v4l2::BUF_TYPE_VIDEO_CAPTURE as i32;
-        let _ =
-            v4l2::ioctl(self.file.as_raw_fd(), &v4l2::STREAMOFF, &mut stream);
+        let (width, height, stride) = (self.width, self.height, self.stride);
+        let full = self.frame_size();
+        let copy = |data: Option<&[u8]>| {
+            let data = data.filter(|data| data.len() >= full)?;
+            let rows = data.chunks(stride).take(height * 3 / 2);
+            let nv12 = rows.flat_map(|row| &row[..width]).copied().collect();
+            Some(Picture { nv12, width, height })
+        };
+        self.capture.frame(copy).ok().flatten().flatten()
     }
 }
 
@@ -313,7 +276,7 @@ impl Picture {
 struct Worker {
     settings: mpsc::Sender<Settings>,
     log: mpsc::Receiver<String>,
-    thread: std::thread::JoinHandle<io::Result<()>>,
+    thread: std::thread::JoinHandle<Result<(), Error>>,
 }
 
 impl Worker {
@@ -416,8 +379,8 @@ fn controls_change_the_picture() {
     eprintln!("+{:.2} s: factory app: {}", at(), factory.describe("0-factory"));
     drop(video);
 
-    let running = boot_firmware(start);
-    let _restore = Restore;
+    let mut rig = Rig::default();
+    let running = boot_firmware(&mut rig.0, start);
     let automatic = Settings::default();
     let session = Session::start(&running, &automatic)
         .expect("the pipeline did not start");
@@ -465,7 +428,7 @@ fn controls_change_the_picture() {
 
     drop(video);
     worker.stop();
-    finish(start);
+    finish(&mut rig.0, start);
 
     assert_eq!(far_lens.last(), Some(&0), "the lens did not go to 0");
     assert_eq!(near_lens.last(), Some(&255), "the lens did not go to 255");
@@ -494,8 +457,8 @@ fn idle_settings_apply_when_video_starts() {
     const WHITE: &str = "temp_K = 9000";
     let start = Instant::now();
     let at = || start.elapsed().as_secs_f32();
-    let running = boot_firmware(start);
-    let _restore = Restore;
+    let mut rig = Rig::default();
+    let running = boot_firmware(&mut rig.0, start);
     let worker = Worker::start(
         Session::start(&running, &Settings::default())
             .expect("the pipeline did not start"),
@@ -541,7 +504,7 @@ fn idle_settings_apply_when_video_starts() {
     }
 
     worker.stop();
-    finish(start);
+    finish(&mut rig.0, start);
 }
 
 #[test]
@@ -581,12 +544,13 @@ fn firmware_loads_from_every_stage() {
     let start = Instant::now();
     let at = || start.elapsed().as_secs_f32();
     let image = boot_image((1920, 1080));
-    let factory = restore_factory()
+    let mut rig = Rig::default();
+    let factory = restore_factory(&mut rig.0)
         .expect("the camera is not settled in its factory mode");
-    let _restore = Restore;
-    let check = |from: &str| {
+    let check = |reboots: &mut Reboots, from: &str| {
         let began = Instant::now();
-        let running = load_firmware(&image).expect("the firmware did not load");
+        let running =
+            load_firmware(reboots, &image).expect("the firmware did not load");
         let mut session = Session::start(&running, &Settings::default())
             .expect("the pipeline did not start");
         session.idle(Duration::from_secs(2)).expect("the session did not last");
@@ -598,33 +562,38 @@ fn firmware_loads_from_every_stage() {
         running
     };
 
-    reboot_to_bootloader(&factory).unwrap();
+    reboot_to_bootloader(&mut rig.0, &factory).unwrap();
     wait_for(Stage::Bootloader, 6).expect("no bootloader");
-    let running = check("the bootloader");
+    let running = check(&mut rig.0, "the bootloader");
 
     // The session above was dropped without a hand-back, as when the
     // application is killed. The firmware is still running.
     assert_eq!(find(), Some((Stage::Firmware, running)));
-    let running = check("firmware left running");
+    let running = check(&mut rig.0, "firmware left running");
 
-    reboot_to_bootloader(&running).unwrap();
+    reboot_to_bootloader(&mut rig.0, &running).unwrap();
     let bootloader = wait_for(Stage::Bootloader, 6).expect("no bootloader");
     while find().is_some_and(|(_, device)| device == bootloader) {
         let _ = enter_boot_rom(&bootloader);
     }
     wait_for(Stage::BootRom, 6).expect("no boot ROM");
-    check("the boot ROM");
-    finish(start);
+    check(&mut rig.0, "the boot ROM");
+    finish(&mut rig.0, start);
 }
 
 /// Puts the camera into the restart loop described at `hand_back`: streams
 /// video, stops it, waits, then reboots the firmware without a stream running.
 /// Returns the boot image and the result of waiting for the factory app.
-fn break_factory_app(start: Instant) -> (Vec<u8>, Result<Device, NotRestored>) {
+fn break_factory_app(
+    reboots: &mut Reboots,
+    start: Instant,
+) -> (Vec<u8>, Result<Device, NotRestored>) {
     let image = boot_image((1920, 1080));
-    restore_factory().expect("the camera is not settled in its factory mode");
+    restore_factory(reboots)
+        .expect("the camera is not settled in its factory mode");
 
-    let running = load_firmware(&image).expect("the firmware did not load");
+    let running =
+        load_firmware(reboots, &image).expect("the firmware did not load");
     let worker = Worker::start(
         Session::start(&running, &Settings::default())
             .expect("the pipeline did not start"),
@@ -633,9 +602,9 @@ fn break_factory_app(start: Instant) -> (Vec<u8>, Result<Device, NotRestored>) {
     watch(&mut video, Some(&worker), 3.0);
     drop(video);
     worker.listen(2.0);
-    reboot_to_bootloader(&running).unwrap();
+    reboot_to_bootloader(reboots, &running).unwrap();
     let _ = worker.thread.join();
-    let broken = restore_factory();
+    let broken = restore_factory(reboots);
     eprintln!(
         "+{:.2} s: after a plain restart with video stopped: {broken:x?}",
         start.elapsed().as_secs_f32()
@@ -650,8 +619,9 @@ fn break_factory_app(start: Instant) -> (Vec<u8>, Result<Device, NotRestored>) {
 fn firmware_restarted_after_video_stops_breaks_the_factory_app_until_repaired()
 {
     let start = Instant::now();
-    let (image, broken) = break_factory_app(start);
-    let repaired = repair(&image);
+    let mut reboots = Reboots::new();
+    let (image, broken) = break_factory_app(&mut reboots, start);
+    let repaired = repair(&mut reboots, &image);
     eprintln!(
         "+{:.2} s: after repair: {repaired:x?}",
         start.elapsed().as_secs_f32()
@@ -675,7 +645,8 @@ fn starting_the_app_mends_a_factory_app_that_keeps_restarting() {
     use crate::camera::Camera;
     let start = Instant::now();
     let at = || start.elapsed().as_secs_f32();
-    let (_, broken) = break_factory_app(start);
+    let mut rig = Rig::default();
+    let (_, broken) = break_factory_app(&mut rig.0, start);
 
     let mut camera = crate::camera::c1::C1Camera::open().unwrap();
     camera.unlock_at_once();
@@ -697,7 +668,7 @@ fn starting_the_app_mends_a_factory_app_that_keeps_restarting() {
     eprintln!("+{:.2} s: the app started up and unlocked it", at());
     std::thread::sleep(Duration::from_secs(2));
     drop(camera);
-    finish(start);
+    finish(&mut rig.0, start);
     assert_eq!(
         broken,
         Err(NotRestored::Restarting),
@@ -715,15 +686,15 @@ fn every_output_size_streams_at_full_rate() {
     let at = || start.elapsed().as_secs_f32();
     let path = crate::firmware::path().unwrap();
     let firmware = crate::firmware::load(&path).unwrap();
-    restore_factory().expect("not settled");
-    let _restore = Restore;
+    let mut rig = Rig::default();
+    restore_factory(&mut rig.0).expect("not settled");
     for (width, height) in
         [(3840u16, 2160u16), (2560, 1440), (1920, 1080), (1280, 720)]
     {
         let mut patched = firmware.clone();
         let entries = depthai::patch_frame_sizes(&mut patched, (width, height));
-        let running =
-            load_firmware(&depthai::boot_image(&patched)).expect("load");
+        let running = load_firmware(&mut rig.0, &depthai::boot_image(&patched))
+            .expect("load");
         let speed = std::fs::read_to_string(format!(
             "/sys/bus/usb/devices/{}-1/speed",
             running.bus
@@ -796,13 +767,22 @@ fn every_output_size_streams_at_full_rate() {
         worker.stop();
         // Hand back with a stream running, as the application does between
         // sizes.
-        hand_back(&running, None);
+        hand_back(&mut rig.0, &running, None);
     }
-    finish(start);
+    finish(&mut rig.0, start);
 }
 
-fn error(code: i32) -> io::Error {
-    io::Error::from_raw_os_error(code)
+/// The OS error code a failed `retrying` ended with.
+fn code(outcome: Result<(), Error>) -> Option<i32> {
+    outcome.unwrap_err().os().and_then(io::Error::raw_os_error)
+}
+
+fn error(code: i32) -> Error {
+    Error::Usb(io::Error::from_raw_os_error(code))
+}
+
+fn refused() -> Error {
+    Error::Refused { call: "buildPipeline", text: String::new() }
 }
 
 #[test]
@@ -816,13 +796,38 @@ fn passing_errors_are_told_from_lasting_ones() {
         libc::ETIMEDOUT,
         libc::EBUSY,
     ] {
-        assert!(transient(&error(code)), "{code} is worth another try");
+        assert!(error(code).transient(), "{code} is worth another try");
+        // The same failure inside an XLink exchange.
+        let inside = xlink::Error::from(io::Error::from_raw_os_error(code));
+        assert!(Error::Link(inside).transient(), "{code} on the link");
     }
     for code in [libc::EINVAL, libc::ENOMEM, libc::ECONNREFUSED, libc::ERANGE] {
-        assert!(!transient(&error(code)), "{code} is not");
+        assert!(!error(code).transient(), "{code} is not");
     }
-    assert!(!transient(&io::Error::other("the camera refused buildPipeline")));
-    assert!(!transient(&io::ErrorKind::InvalidData.into()));
+    assert!(Error::Link(xlink::Error::TimedOut).transient());
+    for lasting in [
+        refused(),
+        Error::Stalled,
+        Error::NoBootRom,
+        Error::Link(xlink::Error::Refused),
+        Error::Link(xlink::Error::Malformed),
+    ] {
+        assert!(!lasting.transient(), "{lasting:?}");
+    }
+}
+
+#[test]
+fn a_missing_permission_and_a_disconnection_are_recognized() {
+    assert!(error(libc::EACCES).permission_denied());
+    assert!(!error(libc::ENODEV).permission_denied());
+    assert!(!refused().permission_denied());
+    for code in [libc::ESHUTDOWN, libc::ENODEV, libc::EPROTO] {
+        assert!(error(code).disconnected());
+        let inside = xlink::Error::from(io::Error::from_raw_os_error(code));
+        assert!(Error::Link(inside).disconnected());
+    }
+    assert!(!error(libc::EACCES).disconnected());
+    assert!(!Error::Link(xlink::Error::TimedOut).disconnected());
 }
 
 #[test]
@@ -846,7 +851,7 @@ fn a_refusal_or_three_is_ridden_out() {
 #[test]
 fn a_lasting_failure_is_not_tried_again() {
     let mut attempts = 0;
-    let outcome: io::Result<()> = retrying(
+    let outcome: Result<(), Error> = retrying(
         Duration::from_secs(5),
         || true,
         || {
@@ -854,17 +859,14 @@ fn a_lasting_failure_is_not_tried_again() {
             Err(error(libc::EINVAL))
         },
     );
-    assert_eq!(
-        (outcome.unwrap_err().raw_os_error(), attempts),
-        (Some(libc::EINVAL), 1)
-    );
+    assert_eq!((code(outcome), attempts), (Some(libc::EINVAL), 1));
 }
 
 #[test]
 fn trying_stops_when_time_is_up_or_the_device_has_gone() {
     let began = Instant::now();
     let mut attempts = 0;
-    let outcome: io::Result<()> = retrying(
+    let outcome: Result<(), Error> = retrying(
         Duration::from_millis(350),
         || true,
         || {
@@ -873,7 +875,7 @@ fn trying_stops_when_time_is_up_or_the_device_has_gone() {
         },
     );
     // The underlying error is returned, not a generic timeout.
-    assert_eq!(outcome.unwrap_err().raw_os_error(), Some(libc::ESHUTDOWN));
+    assert_eq!(code(outcome), Some(libc::ESHUTDOWN));
     assert!((3..=5).contains(&attempts), "{attempts} attempts");
     assert!(began.elapsed() < Duration::from_secs(1));
 
@@ -883,25 +885,26 @@ fn trying_stops_when_time_is_up_or_the_device_has_gone() {
         present -= 1;
         present > 0
     };
-    let outcome: io::Result<()> =
+    let outcome: Result<(), Error> =
         retrying(Duration::from_secs(5), gone, || {
             attempts += 1;
             Err(error(libc::ENODEV))
         });
-    assert_eq!(
-        (outcome.unwrap_err().raw_os_error(), attempts),
-        (Some(libc::ENODEV), 2)
-    );
+    assert_eq!((code(outcome), attempts), (Some(libc::ENODEV), 2));
 }
 
 #[test]
 fn the_step_is_named_and_the_cause_kept() {
-    let named = context("connecting to the firmware", error(libc::ESHUTDOWN));
-    let text = named.to_string();
+    let named = Error::Connect(Box::new(error(libc::ESHUTDOWN)));
+    let text = crate::error::chain(&named);
     assert!(
-        text.starts_with("connecting to the firmware: ")
+        text.starts_with("could not connect to the firmware: ")
             && text.contains("os error 108"),
         "{text}"
+    );
+    assert_eq!(
+        crate::error::chain(&Error::Link(xlink::Error::TimedOut)),
+        "the device did not answer in time"
     );
 }
 
@@ -926,17 +929,18 @@ fn a_stale_entry_is_not_mistaken_for_the_camera() {
     let firmware = entry(Stage::Firmware, 8, 6);
     let old_firmware = entry(Stage::Firmware, 8, 4);
 
-    assert_eq!(pick(vec![], &[]), None);
-    assert_eq!(pick(vec![factory.clone()], &[]), Some(factory.clone()));
+    let none = |_: &Device| false;
+    assert_eq!(pick(vec![], none), None);
+    assert_eq!(pick(vec![factory.clone()], none), Some(factory.clone()));
     // A bootloader or boot ROM entry wins over a factory or firmware entry.
     for order in [
         vec![factory.clone(), bootloader.clone()],
         vec![bootloader.clone(), factory.clone()],
     ] {
-        assert_eq!(pick(order, &[]), Some(bootloader.clone()));
+        assert_eq!(pick(order, none), Some(bootloader.clone()));
     }
     assert_eq!(
-        pick(vec![old_firmware.clone(), bootloader.clone(), rom.clone()], &[]),
+        pick(vec![old_firmware.clone(), bootloader.clone(), rom.clone()], none),
         Some(rom.clone())
     );
     // New firmware next to the stale entry of the device it replaced.
@@ -945,22 +949,21 @@ fn a_stale_entry_is_not_mistaken_for_the_camera() {
         vec![firmware.clone(), old_firmware.clone()],
     ] {
         assert_eq!(
-            pick(order, std::slice::from_ref(&old_firmware.1)),
+            pick(order, |device| *device == old_firmware.1),
             Some(firmware.clone())
         );
     }
     // The factory app next to the stale entry of the firmware it was handed
     // back from.
     assert_eq!(
-        pick(
-            vec![firmware.clone(), factory.clone()],
-            std::slice::from_ref(&firmware.1)
-        ),
+        pick(vec![firmware.clone(), factory.clone()], |device| {
+            *device == firmware.1
+        }),
         Some(factory.clone())
     );
     // Only entries the caller has already dealt with.
     assert_eq!(
-        pick(vec![factory.clone()], std::slice::from_ref(&factory.1)),
+        pick(vec![factory.clone()], |device| *device == factory.1),
         None
     );
 }
@@ -980,23 +983,25 @@ fn soak_streaming_never_loses_the_camera() {
         .and_then(|n| n.parse().ok())
         .unwrap_or(20);
     let image = boot_image((1920, 1080));
-    restore_factory().expect("the camera is not settled in its factory mode");
-    let _restore = Restore;
+    let mut rig = Rig::default();
+    restore_factory(&mut rig.0)
+        .expect("the camera is not settled in its factory mode");
 
     let mut losses = Vec::new();
     let mut stalls = Vec::new();
     for round in 1..=rounds {
-        let running = load_firmware(&image).expect("the firmware did not load");
+        let running = load_firmware(&mut rig.0, &image)
+            .expect("the firmware did not load");
         let session = match Session::start(&running, &Settings::default()) {
             // `Session::start` detected a stalled start. Reload, as the
             // application does.
-            Err(error) if stalled(&error) => {
+            Err(Error::Stalled) => {
                 eprintln!(
                     "+{:.2} s: round {round}: a stalled start, caught",
                     at()
                 );
                 stalls.push(round);
-                let _ = reboot_to_bootloader(&running);
+                let _ = reboot_to_bootloader(&mut rig.0, &running);
                 continue;
             }
             started => started.expect("the pipeline did not start"),
@@ -1007,8 +1012,7 @@ fn soak_streaming_never_loses_the_camera() {
         let (mut frames, mut log, mut lost) = (0, String::new(), None);
         while streaming.elapsed() < Duration::from_secs(6) && lost.is_none() {
             log += &worker.log.try_iter().collect::<Vec<_>>().join("\n");
-            let fd = video.file.as_raw_fd();
-            match v4l2::wait_readable(fd, 100) {
+            match video.capture.wait(100) {
                 Ok(true) => {
                     frames += usize::from(video.count_frame() == Some(true))
                 }
@@ -1041,7 +1045,7 @@ fn soak_streaming_never_loses_the_camera() {
         match lost {
             None => {
                 worker.stop();
-                hand_back(&running, None);
+                hand_back(&mut rig.0, &running, None);
             }
             Some(how) => {
                 let after = streaming.elapsed().as_secs_f32();
@@ -1067,8 +1071,8 @@ fn soak_streaming_never_loses_the_camera() {
                     find().map(|(stage, _)| stage)
                 );
                 losses.push(round);
-                restore_factory()
-                    .or_else(|_| repair(&image))
+                restore_factory(&mut rig.0)
+                    .or_else(|_| repair(&mut rig.0, &image))
                     .expect("unplug the camera");
             }
         }
@@ -1077,44 +1081,31 @@ fn soak_streaming_never_loses_the_camera() {
         "+{:.2} s: {rounds} rounds, stalled starts caught in {stalls:?}, lost in {losses:?}",
         at()
     );
-    finish(start);
+    finish(&mut rig.0, start);
     assert!(
         losses.is_empty(),
         "the camera dropped off the bus in rounds {losses:?}"
     );
 }
 
-#[test]
-fn a_stalled_start_is_told_from_other_failures() {
-    assert!(stalled(&io::Error::other(Stalled)));
-    assert!(!stalled(&io::Error::other("the camera refused buildPipeline")));
-    assert!(!stalled(&error(libc::ESHUTDOWN)));
-    assert!(!stalled(&context(
-        "connecting to the firmware",
-        io::Error::other(Stalled)
-    )));
-    assert_eq!(
-        io::Error::other(Stalled).to_string(),
-        "the firmware did not start its camera"
-    );
-}
-
+/// A device is sent one request and then skipped, until the record expires.
 #[test]
 fn a_device_is_told_to_restart_only_once() {
     let start = Instant::now();
     let later = |seconds| start + Duration::from_secs(seconds);
     let (first, second) =
         (entry(Stage::Firmware, 8, 6).1, entry(Stage::Firmware, 8, 7).1);
-    let mut told = Vec::new();
-    assert!(note_reboot(&mut told, &first, start));
-    assert!(
-        !note_reboot(&mut told, &first, later(1)),
-        "the same device a second later"
-    );
-    assert!(note_reboot(&mut told, &second, later(1)), "another device");
+    let mut reboots = Reboots::new();
+    assert!(!reboots.sent(&first, start));
+    assert!(reboots.note(&first, start));
+    assert!(reboots.sent(&first, later(1)));
+    assert!(!reboots.note(&first, later(1)), "the same device a second later");
+    assert!(!reboots.sent(&second, later(1)));
+    assert!(reboots.note(&second, later(1)), "another device");
     // Entries expire, because device numbers are eventually reused.
-    assert!(note_reboot(&mut told, &first, later(31)));
-    assert_eq!(told.len(), 1);
+    assert!(!reboots.sent(&first, later(31)));
+    assert!(reboots.note(&first, later(31)));
+    assert_eq!(reboots.0.len(), 1);
 }
 
 /// A recovery tool, not a check. Runs `repair` on the camera in whatever state
@@ -1128,7 +1119,7 @@ fn mend_the_camera() {
         .expect("firmware file missing or not the pinned build");
     depthai::patch_frame_sizes(&mut firmware, (1920, 1080));
     let before = find().map(|(stage, _)| stage);
-    let mended = repair(&depthai::boot_image(&firmware));
+    let mended = repair(&mut Reboots::new(), &depthai::boot_image(&firmware));
     eprintln!("was {before:?}; now {mended:x?}");
     mended.expect("the camera was not mended; unplug it and plug it back in");
 }

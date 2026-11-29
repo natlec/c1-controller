@@ -183,7 +183,8 @@ useful as tools:
 | `src/camera/demo.rs` | Fake camera for UI work. |
 | `src/firmware.rs` | Firmware download and verification. |
 | `src/settings.rs` | Saved settings. |
-| `src/v4l2.rs`, `src/usbfs.rs` | Kernel interfaces. All `unsafe` code is in these two files. |
+| `src/error.rs` | Formats an error with its causes. |
+| `src/v4l2.rs`, `src/usbfs.rs` | Kernel interfaces, including the capture stream the preview uses. All `unsafe` code is in these two files. |
 
 To add a backend, implement `Camera` in a new module under `src/camera/` and
 add a `Source` variant in `src/camera.rs` for `discover()` and `open()`.

@@ -18,11 +18,11 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::rpc::{self, Value};
-use super::xlink::Link;
+use super::xlink::{self, Link};
 use super::{control, pipeline, uvc};
 use crate::settings::Settings;
 use crate::usbfs::{self, Device};
@@ -55,14 +55,95 @@ pub enum Stage {
     BootRom,
 }
 
-/// Returns the connected camera and its stage.
-pub fn find() -> Option<(Stage, Device)> {
-    find_except(&[])
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// A device node could not be opened, or a transfer outside an XLink
+    /// connection failed.
+    #[error("USB error")]
+    Usb(#[from] io::Error),
+    #[error(transparent)]
+    Link(#[from] xlink::Error),
+    #[error("could not connect to the firmware")]
+    Connect(#[source] Box<Error>),
+    #[error("the bootloader did not restart into the boot ROM")]
+    StillBootloader,
+    #[error(
+        "the camera did not reach its boot ROM; unplug it and plug it back in"
+    )]
+    NoBootRom,
+    #[error("the camera did not start the firmware")]
+    NoFirmware,
+    /// The firmware acknowledged the pipeline but never logged
+    /// `CAMERA_STARTED`.
+    ///
+    /// In this state no video is produced and the firmware reboots when a
+    /// UVC stream is next stopped. Loading the firmware again clears it.
+    #[error("the firmware did not start its camera")]
+    Stalled,
+    /// The firmware answered an RPC with a failure. `text` is whatever
+    /// printable text the reply held.
+    #[error("the camera refused {call}: {text}")]
+    Refused { call: &'static str, text: String },
 }
 
-/// Like [`find`], ignoring the devices in `left`.
-fn find_except(left: &[Device]) -> Option<(Stage, Device)> {
-    pick(stages(), left)
+impl Error {
+    /// Returns the error from the system call that failed, if one did.
+    fn os(&self) -> Option<&io::Error> {
+        match self {
+            Error::Usb(error) | Error::Link(xlink::Error::Usb(error)) => {
+                Some(error)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns whether the user lacks access to the camera's USB device
+    /// node.
+    pub fn permission_denied(&self) -> bool {
+        self.os().is_some_and(|error| {
+            error.kind() == io::ErrorKind::PermissionDenied
+        })
+    }
+
+    /// Returns whether this is an error a USB device produces as it
+    /// disconnects.
+    pub fn disconnected(&self) -> bool {
+        let code = self.os().and_then(io::Error::raw_os_error);
+        matches!(code, Some(libc::ESHUTDOWN | libc::ENODEV | libc::EPROTO))
+    }
+
+    /// Returns whether this is an error a device can produce while it is
+    /// appearing or disconnecting, and that may not recur on a retry.
+    fn transient(&self) -> bool {
+        use io::ErrorKind::{NotFound, PermissionDenied, TimedOut};
+        if matches!(self, Error::Link(xlink::Error::TimedOut)) {
+            return true;
+        }
+        let Some(error) = self.os() else { return false };
+        matches!(error.kind(), TimedOut | NotFound | PermissionDenied)
+            || matches!(
+                error.raw_os_error(),
+                Some(
+                    libc::ESHUTDOWN
+                        | libc::ENODEV
+                        | libc::EPROTO
+                        | libc::EIO
+                        | libc::ENXIO
+                        | libc::EBUSY
+                )
+            )
+    }
+}
+
+/// Returns the connected camera and its stage.
+pub fn find() -> Option<(Stage, Device)> {
+    pick(stages(), |_| false)
+}
+
+/// Like [`find`], ignoring devices that have been sent a reboot request.
+fn find_next(reboots: &Reboots) -> Option<(Stage, Device)> {
+    let now = Instant::now();
+    pick(stages(), |device| reboots.sent(device, now))
 }
 
 /// Returns every sysfs entry that looks like the camera.
@@ -82,13 +163,13 @@ fn listed(device: &Device) -> bool {
 /// USB 3 device disconnecting, so the entry for the factory app or firmware
 /// can remain after the camera has restarted as a USB 2 bootloader or boot
 /// ROM. One camera is in one stage, so a bootloader or boot ROM entry takes
-/// precedence. Entries in `left` are devices the caller has already told to
-/// restart.
+/// precedence. Entries for which `left` returns true are devices already
+/// told to restart.
 fn pick(
     mut entries: Vec<(Stage, Device)>,
-    left: &[Device],
+    left: impl Fn(&Device) -> bool,
 ) -> Option<(Stage, Device)> {
-    entries.retain(|(_, device)| !left.contains(device));
+    entries.retain(|(_, device)| !left(device));
     let position =
         |wanted| entries.iter().position(|(stage, _)| *stage == wanted);
     let chosen = position(Stage::BootRom)
@@ -114,48 +195,76 @@ fn stage(device: &Device) -> Option<Stage> {
 // Moving between stages
 // ---------------------------------------------------------------------------
 
-/// Devices recently sent a reboot request, with the time of the request.
+/// The devices recently sent a reboot request, with the time of each
+/// request.
 ///
 /// A device stays listed for a moment after it is told to reboot. A second
 /// request in that window can reach it part-way through restarting; in
-/// testing the camera then dropped off the bus until it was replugged.
-static REBOOTED: Mutex<Vec<(Device, Instant)>> = Mutex::new(Vec::new());
-/// How long a device stays in `REBOOTED`. Device numbers are not reused
-/// this quickly.
+/// testing the camera then dropped off the bus until it was replugged. The
+/// kernel can also keep the entry of a device that has gone. The functions
+/// here therefore send a device at most one request, and skip it when
+/// looking for the camera's next stage.
+///
+/// The record only covers requests made through it. Whatever drives the
+/// camera should keep one value for as long as it does.
+#[derive(Default)]
+pub struct Reboots(Vec<(Device, Instant)>);
+
+/// How long a request stays on record. Device numbers are not reused this
+/// quickly.
 const REBOOT_MEMORY: Duration = Duration::from_secs(30);
 
-/// Records that `device` is being sent a reboot request at `now`. Returns
-/// false if one was already sent within `REBOOT_MEMORY`.
-fn note_reboot(
-    rebooted: &mut Vec<(Device, Instant)>,
-    device: &Device,
-    now: Instant,
-) -> bool {
-    rebooted.retain(|(_, when)| now.duration_since(*when) < REBOOT_MEMORY);
-    let first = !rebooted.iter().any(|(known, _)| known == device);
-    if first {
-        rebooted.push((device.clone(), now));
+impl Reboots {
+    pub fn new() -> Self {
+        Self::default()
     }
-    first
+
+    /// Records that `device` has restarted by itself. It is then treated
+    /// like a device that was sent a request: it is not sent one, and its
+    /// entry is skipped if it lingers.
+    pub fn gone(&mut self, device: &Device) {
+        self.note(device, Instant::now());
+    }
+
+    /// Returns whether a request to `device` is on record at `now`.
+    fn sent(&self, device: &Device, now: Instant) -> bool {
+        self.0.iter().any(|(known, when)| {
+            known == device && now.duration_since(*when) < REBOOT_MEMORY
+        })
+    }
+
+    /// Records a request to `device` at `now`. Returns false if one was
+    /// already on record.
+    fn note(&mut self, device: &Device, now: Instant) -> bool {
+        self.0.retain(|(_, when)| now.duration_since(*when) < REBOOT_MEMORY);
+        let first = !self.sent(device, now);
+        if first {
+            self.0.push((device.clone(), now));
+        }
+        first
+    }
 }
 
 /// Asks the factory app or the firmware to reboot into the bootloader.
 ///
 /// The device often disconnects before acknowledging, so an error does not
-/// mean the request was ignored. Does nothing if `device` was already sent a
-/// request recently.
-pub fn reboot_to_bootloader(device: &Device) -> io::Result<()> {
+/// mean the request was ignored. Does nothing if `reboots` has a request to
+/// `device` on record. A request is recorded once the device's node has
+/// been opened, whether or not the transfer then succeeds.
+pub fn reboot_to_bootloader(
+    reboots: &mut Reboots,
+    device: &Device,
+) -> Result<(), Error> {
     // Vendor request understood by DepthAI firmware and the factory app.
     const REQUEST_TYPE: u8 = 0x00;
     const REQUEST: u8 = 0xf5;
     const VALUE: u16 = 0x0da1;
 
     let handle = usbfs::open(device)?;
-    let mut rebooted = REBOOTED.lock().unwrap_or_else(PoisonError::into_inner);
-    if !note_reboot(&mut rebooted, device, Instant::now()) {
+    if !reboots.note(device, Instant::now()) {
         return Ok(());
     }
-    handle.control(REQUEST_TYPE, REQUEST, VALUE, 0)
+    Ok(handle.control(REQUEST_TYPE, REQUEST, VALUE, 0)?)
 }
 
 /// The bootloader command to reboot into the USB boot ROM.
@@ -171,7 +280,7 @@ const USB_ROM_BOOT: [u8; 4] = 0u32.to_le_bytes();
 /// the command is acknowledged: the bootloader then asks the host to release
 /// the packet, and if that request goes unanswered it restarts as a
 /// bootloader instead of entering the boot ROM.
-pub fn enter_boot_rom(bootloader: &Device) -> io::Result<()> {
+pub fn enter_boot_rom(bootloader: &Device) -> Result<(), Error> {
     let pipe = usbfs::open(bootloader)?.claim_bulk(0)?;
     let mut link = Link::connect(pipe, Duration::from_secs(3))?;
     // The bootloader accepts the command whether or not its watchdog is
@@ -185,16 +294,16 @@ pub fn enter_boot_rom(bootloader: &Device) -> io::Result<()> {
     while result.is_ok() && Instant::now() < deadline {
         result = link.idle(Duration::from_millis(100));
     }
-    match result {
-        Err(error) if disconnected(&error) => Ok(()),
+    match result.map_err(Error::from) {
+        Err(error) if error.disconnected() => Ok(()),
         Err(error) => Err(error),
-        Ok(()) => Err(io::ErrorKind::TimedOut.into()),
+        Ok(()) => Err(Error::StillBootloader),
     }
 }
 
 /// Uploads a boot image to the boot ROM, which runs it once the transfer
 /// ends.
-pub fn upload(rom: &Device, image: &[u8]) -> io::Result<()> {
+pub fn upload(rom: &Device, image: &[u8]) -> Result<(), Error> {
     const CHUNK: usize = 1 << 20;
     const TIMEOUT: Duration = Duration::from_secs(2);
     // The boot ROM enumerates at high speed, where bulk packets are 512
@@ -222,39 +331,19 @@ const GRACE: Duration = Duration::from_secs(5);
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 const POLL_PAUSE: Duration = Duration::from_millis(50);
 
-/// Returns whether `error` is one a USB device produces as it disconnects.
-fn disconnected(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(libc::ESHUTDOWN | libc::ENODEV | libc::EPROTO)
-    )
-}
-
-/// Returns whether `error` is one a device can produce while it is
-/// appearing or disconnecting, and that may not recur on a retry.
-fn transient(error: &io::Error) -> bool {
-    use io::ErrorKind::{NotFound, PermissionDenied, TimedOut};
-    matches!(error.kind(), TimedOut | NotFound | PermissionDenied)
-        || disconnected(error)
-        || matches!(
-            error.raw_os_error(),
-            Some(libc::EIO | libc::ENXIO | libc::EBUSY)
-        )
-}
-
 /// Calls `attempt` until it succeeds, fails with a non-transient error, or
 /// `patience` runs out. `worth_it` is checked before each retry and stops
 /// the loop when it returns false. The last error is returned unchanged.
 fn retrying<T>(
     patience: Duration,
     mut worth_it: impl FnMut() -> bool,
-    mut attempt: impl FnMut() -> io::Result<T>,
-) -> io::Result<T> {
+    mut attempt: impl FnMut() -> Result<T, Error>,
+) -> Result<T, Error> {
     let deadline = Instant::now() + patience;
     loop {
         match attempt() {
             Err(error)
-                if transient(&error)
+                if error.transient()
                     && Instant::now() < deadline
                     && worth_it() =>
             {
@@ -263,11 +352,6 @@ fn retrying<T>(
             done => return done,
         }
     }
-}
-
-/// Wraps `error` with the step it occurred in, keeping its `ErrorKind`.
-pub fn context(step: &str, error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), format!("{step}: {error}"))
 }
 
 /// Prints a timestamped line to stderr if `C1_CONTROLLER_TRACE` is set.
@@ -292,6 +376,8 @@ pub mod faults {
     use std::io;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use super::Error;
+
     /// The number of upcoming attempts to connect to the firmware that fail
     /// with `ESHUTDOWN`.
     pub static REFUSED_CONNECTIONS: AtomicU32 = AtomicU32::new(0);
@@ -311,9 +397,9 @@ pub mod faults {
         take(&STALLED_STARTS)
     }
 
-    pub fn connection() -> io::Result<()> {
+    pub fn connection() -> Result<(), Error> {
         if take(&REFUSED_CONNECTIONS) {
-            Err(io::Error::from_raw_os_error(libc::ESHUTDOWN))
+            Err(Error::Usb(io::Error::from_raw_os_error(libc::ESHUTDOWN)))
         } else {
             Ok(())
         }
@@ -324,17 +410,17 @@ pub mod faults {
 /// `image`, and returns the firmware's device. Takes about three seconds.
 ///
 /// Transient errors from a stage are retried by going round the loop again.
-/// `EACCES` is fatal once a device has been present for longer than `GRACE`.
-pub fn load_firmware(image: &[u8]) -> io::Result<Device> {
+/// A permission error is fatal once a device has been present for longer
+/// than `GRACE`.
+pub fn load_firmware(
+    reboots: &mut Reboots,
+    image: &[u8],
+) -> Result<Device, Error> {
     let deadline = Instant::now() + Duration::from_secs(25);
-    // Devices that have been sent a reboot request. Their sysfs entries can
-    // outlive them, and the device that runs the new firmware is never one
-    // of them.
-    let mut left: Vec<Device> = Vec::new();
     // The device currently being handled and when it was first seen.
     let mut current: Option<(Device, Instant)> = None;
     loop {
-        let found = find_except(&left);
+        let found = find_next(reboots);
         if let Some((_, device)) = &found
             && current.as_ref().is_none_or(|(known, _)| known != device)
         {
@@ -346,19 +432,15 @@ pub fn load_firmware(image: &[u8]) -> io::Result<Device> {
         // `Ok(true)` once the image has been uploaded.
         let step = match &found {
             Some((Stage::Factory | Stage::Firmware, device)) => {
-                match reboot_to_bootloader(device) {
-                    Err(error)
-                        if error.kind() == io::ErrorKind::PermissionDenied =>
-                    {
-                        Err(error)
-                    }
+                match reboot_to_bootloader(reboots, device) {
+                    Err(error) if error.permission_denied() => Err(error),
                     // Either the request was sent or the device was already
                     // disconnecting. Do not send it another.
                     result => {
                         trace(|| {
                             format!("reboot request to {device:x?}: {result:?}")
                         });
-                        left.push(device.clone());
+                        reboots.note(device, Instant::now());
                         Ok(false)
                     }
                 }
@@ -379,29 +461,20 @@ pub fn load_firmware(image: &[u8]) -> io::Result<Device> {
         }
         match step {
             Ok(true) => break,
-            Err(error)
-                if error.kind() == io::ErrorKind::PermissionDenied
-                    && !within_grace =>
-            {
+            Err(error) if error.permission_denied() && !within_grace => {
                 return Err(error);
             }
             _ => {}
         }
         if Instant::now() > deadline {
-            return Err(io::Error::other(
-                "the camera did not reach its boot ROM; unplug it and plug it back in",
-            ));
+            return Err(Error::NoBootRom);
         }
         std::thread::sleep(POLL_PAUSE);
     }
     loop {
-        match find_except(&left) {
+        match find_next(reboots) {
             Some((Stage::Firmware, device)) => return Ok(device),
-            _ if Instant::now() > deadline => {
-                return Err(io::Error::other(
-                    "the camera did not start the firmware",
-                ));
-            }
+            _ if Instant::now() > deadline => return Err(Error::NoFirmware),
             _ => std::thread::sleep(POLL_PAUSE),
         }
     }
@@ -426,27 +499,6 @@ const RESEND_AFTER: [Duration; 2] =
 /// Log lines kept for [`Session::take_log`] before the oldest is dropped.
 const MAX_LOG: usize = 64;
 
-/// The firmware acknowledged the pipeline but never logged
-/// `CAMERA_STARTED`.
-///
-/// In this state no video is produced and the firmware reboots when a UVC
-/// stream is next stopped. Loading the firmware again clears it.
-#[derive(Debug)]
-struct Stalled;
-
-impl std::fmt::Display for Stalled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the firmware did not start its camera")
-    }
-}
-
-impl std::error::Error for Stalled {}
-
-/// Returns whether an error from [`Session::start`] is a stalled start.
-pub fn stalled(error: &io::Error) -> bool {
-    error.get_ref().is_some_and(|inner| inner.is::<Stalled>())
-}
-
 /// A connection to running firmware with a webcam pipeline started.
 pub struct Session {
     link: Link,
@@ -468,7 +520,10 @@ impl Session {
     /// output size (see `depthai::patch_frame_sizes`). The firmware's
     /// watchdog reboots it unless [`Session::idle`] is called at least
     /// twice a second from here on.
-    pub fn start(firmware: &Device, settings: &Settings) -> io::Result<Self> {
+    pub fn start(
+        firmware: &Device,
+        settings: &Settings,
+    ) -> Result<Self, Error> {
         // Newly started firmware can reject its first transfers. Retry
         // while it is still on the bus.
         let connect = || {
@@ -482,9 +537,8 @@ impl Session {
             Ok((link, rpc, control))
         };
         let (link, rpc, control) =
-            retrying(GRACE, || listed(firmware), connect).map_err(|error| {
-                context("connecting to the firmware", error)
-            })?;
+            retrying(GRACE, || listed(firmware), connect)
+                .map_err(|error| Error::Connect(Box::new(error)))?;
         let mut session = Self {
             link,
             rpc,
@@ -525,7 +579,7 @@ impl Session {
             )
         });
         if !started {
-            return Err(io::Error::other(Stalled));
+            return Err(Error::Stalled);
         }
         Ok(session)
     }
@@ -541,7 +595,7 @@ impl Session {
     /// The firmware drops control messages unless a host is streaming
     /// video. The session keeps the settings and re-sends them when a stream
     /// starts (see [`Session::idle`]).
-    pub fn set(&mut self, settings: &Settings) -> io::Result<()> {
+    pub fn set(&mut self, settings: &Settings) -> Result<(), Error> {
         let old = std::mem::replace(&mut self.settings, *settings);
         if (old.auto_focus, old.lens_position)
             != (settings.auto_focus, settings.lens_position)
@@ -558,7 +612,7 @@ impl Session {
 
     /// Services the firmware for `duration`: feeds its watchdog, answers
     /// its requests, and re-sends the settings after a stream has started.
-    pub fn idle(&mut self, duration: Duration) -> io::Result<()> {
+    pub fn idle(&mut self, duration: Duration) -> Result<(), Error> {
         self.link.idle(duration)?;
         let now = Instant::now();
         self.collect_log(now);
@@ -594,15 +648,19 @@ impl Session {
     /// Calls the firmware function `name` and returns the msgpack reply.
     fn call(
         &mut self,
-        name: &str,
+        name: &'static str,
         arguments: Vec<Value>,
-    ) -> io::Result<Vec<u8>> {
+    ) -> Result<Vec<u8>, Error> {
         self.request(rpc::request(name, arguments), name)
     }
 
     /// Sends an encoded RPC request and returns the reply. `name` is only
     /// used in the error.
-    fn request(&mut self, request: Vec<u8>, name: &str) -> io::Result<Vec<u8>> {
+    fn request(
+        &mut self,
+        request: Vec<u8>,
+        name: &'static str,
+    ) -> Result<Vec<u8>, Error> {
         self.link.write(self.rpc, &request, Duration::from_secs(3))?;
         let reply = self.link.read(self.rpc, Duration::from_secs(15))?;
         if !rpc::succeeded(&reply) {
@@ -611,8 +669,8 @@ impl Session {
         Ok(reply)
     }
 
-    fn send(&mut self, message: &[u8]) -> io::Result<()> {
-        self.link.write(self.control, message, Duration::from_secs(2))
+    fn send(&mut self, message: &[u8]) -> Result<(), Error> {
+        Ok(self.link.write(self.control, message, Duration::from_secs(2))?)
     }
 }
 
@@ -636,13 +694,13 @@ impl Resend {
 }
 
 /// Builds an error from an RPC reply, including any text in it.
-fn refusal(name: &str, reply: &[u8]) -> io::Error {
+fn refusal(call: &'static str, reply: &[u8]) -> Error {
     let text: String = reply
         .iter()
         .filter(|byte| byte.is_ascii_graphic() || **byte == b' ')
         .map(|&byte| char::from(byte))
         .collect();
-    io::Error::other(format!("the camera refused {name}: {text}"))
+    Error::Refused { call, text }
 }
 
 // ---------------------------------------------------------------------------
@@ -679,7 +737,11 @@ pub enum NotRestored {
 /// repeats until the camera is power-cycled or handed back with a stream
 /// running. The exact trigger is not understood, so the stream is always
 /// started. `session`, if given, is serviced in the meantime.
-pub fn hand_back(firmware: &Device, mut session: Option<&mut Session>) {
+pub fn hand_back(
+    reboots: &mut Reboots,
+    firmware: &Device,
+    mut session: Option<&mut Session>,
+) {
     // Returns false if the session has failed.
     let mut service = |duration| match &mut session {
         Some(session) => session.idle(duration).is_ok(),
@@ -692,17 +754,19 @@ pub fn hand_back(firmware: &Device, mut session: Option<&mut Session>) {
         uvc::discover().into_iter().find(|(name, _)| name.contains(VIDEO_NAME));
     // Starting a stream fails with `EBUSY` if another application is
     // already streaming, which serves the same purpose.
-    let stream = node.and_then(|(_, path)| uvc::Stream::start(&path).ok());
+    let stream = node.and_then(|(_, path)| uvc::stream(&path).ok());
     if let Some(stream) = &stream {
         let deadline = Instant::now() + Duration::from_secs(3);
-        while !stream.has_frame()
+        while !stream.wait(0).unwrap_or(false)
             && Instant::now() < deadline
             && service(POLL_PAUSE)
         {}
         // Give the sensor time to finish starting after the first frame.
         service(Duration::from_millis(500));
     }
-    let _ = reboot_to_bootloader(firmware);
+    let _ = reboot_to_bootloader(reboots, firmware);
+    // Whether or not the request was sent, the device is not asked again.
+    reboots.note(firmware, Instant::now());
     // Keep the stream open until the device has disconnected.
     let deadline = Instant::now() + Duration::from_secs(2);
     while listed(firmware) && Instant::now() < deadline {
@@ -712,9 +776,9 @@ pub fn hand_back(firmware: &Device, mut session: Option<&mut Session>) {
 
 /// Hands back the camera if it is running firmware that no session is
 /// attached to.
-pub fn leave_firmware() {
-    if let Some((Stage::Firmware, device)) = find() {
-        hand_back(&device, None);
+pub fn leave_firmware(reboots: &mut Reboots) {
+    if let Some((Stage::Firmware, device)) = find_next(reboots) {
+        hand_back(reboots, &device, None);
     }
 }
 
@@ -723,8 +787,8 @@ pub fn leave_firmware() {
 ///
 /// Returns once the factory app has stayed on the bus for `SETTLED`. From
 /// the firmware this takes about 17 seconds.
-pub fn restore_factory() -> Result<Device, NotRestored> {
-    restore_factory_unless(|| false)
+pub fn restore_factory(reboots: &mut Reboots) -> Result<Device, NotRestored> {
+    restore_factory_unless(reboots, || false)
 }
 
 /// Like [`restore_factory`], but returns `NotRestored::Abandoned` once
@@ -733,15 +797,15 @@ pub fn restore_factory() -> Result<Device, NotRestored> {
 /// `stop` is checked after a camera running the firmware has been handed
 /// back, so stopping early never leaves the firmware running.
 pub fn restore_factory_unless(
+    reboots: &mut Reboots,
     stop: impl Fn() -> bool,
 ) -> Result<Device, NotRestored> {
     let deadline = Instant::now() + Duration::from_secs(60);
-    let mut handed_back: Vec<Device> = Vec::new();
     // The factory device last seen and when it appeared.
     let mut seen: Option<(Device, Instant)> = None;
     let mut appearances = 0;
     loop {
-        match find_except(&handed_back) {
+        match find_next(reboots) {
             Some((Stage::Factory, device)) => match &seen {
                 Some((same, since)) if *same == device => {
                     if since.elapsed() >= SETTLED {
@@ -759,8 +823,7 @@ pub fn restore_factory_unless(
             },
             Some((Stage::BootRom, _)) => return Err(NotRestored::BootRom),
             Some((Stage::Firmware, device)) => {
-                hand_back(&device, None);
-                handed_back.push(device);
+                hand_back(reboots, &device, None);
             }
             Some((Stage::Bootloader, _)) | None => {}
         }
@@ -777,14 +840,17 @@ pub fn restore_factory_unless(
 /// Recovers a camera whose factory app keeps restarting (see
 /// [`hand_back`]) by loading the firmware in `image` and handing it back
 /// with a stream running.
-pub fn repair(image: &[u8]) -> Result<Device, NotRestored> {
-    let handed_back = load_firmware(image).and_then(|device| {
+pub fn repair(
+    reboots: &mut Reboots,
+    image: &[u8],
+) -> Result<Device, NotRestored> {
+    let handed_back = load_firmware(reboots, image).and_then(|device| {
         let mut session = Session::start(&device, &Settings::default())?;
-        hand_back(&device, Some(&mut session));
+        hand_back(reboots, &device, Some(&mut session));
         Ok(())
     });
     match handed_back {
-        Ok(()) => restore_factory(),
+        Ok(()) => restore_factory(reboots),
         Err(_) => Err(NotRestored::Restarting),
     }
 }

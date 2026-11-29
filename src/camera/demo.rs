@@ -4,10 +4,9 @@
 //! It has the kinds of control an unlocked Opal C1 has, including controls that
 //! are only enabled when another is in manual mode.
 
-use std::io;
 use std::path::Path;
 
-use super::{Camera, Control, Group};
+use super::{Camera, Control, Error, Group};
 
 pub const NAME: &str = "Demo Camera";
 
@@ -66,16 +65,16 @@ impl DemoCamera {
 }
 
 impl Camera for DemoCamera {
-    fn controls(&mut self) -> io::Result<Vec<Control>> {
+    fn controls(&mut self) -> Result<Vec<Control>, Error> {
         Ok(self.controls.clone())
     }
 
-    fn set(&mut self, id: u32, value: i64) -> io::Result<()> {
+    fn set(&mut self, id: u32, value: i64) -> Result<(), Error> {
         let control = self
             .controls
             .iter_mut()
             .find(|c| c.id == id && c.enabled)
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::EACCES))?;
+            .ok_or(Error::Disabled)?;
         control.value = value;
         // A manual value is only enabled while its automatic mode is off.
         let follower = match id {

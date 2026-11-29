@@ -102,8 +102,109 @@ pub fn wait_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
     Ok(r > 0)
 }
 
+/// A running capture stream.
+///
+/// Dropping it stops the stream.
+pub struct Capture {
+    file: File,
+    buffers: Vec<Mapping>,
+    format: PixFormat,
+}
+
+impl Capture {
+    /// Opens `path`, asks for `fourcc` at `size`, maps `buffers` capture
+    /// buffers and starts streaming.
+    ///
+    /// The driver substitutes the nearest format it supports; check
+    /// [`Capture::format`]. Fails with `EBUSY` if another process is
+    /// streaming from the device.
+    pub fn start(
+        path: &Path,
+        fourcc: u32,
+        (width, height): (u32, u32),
+        buffers: u32,
+    ) -> io::Result<Self> {
+        let file = open(path)?;
+        let fd = file.as_raw_fd();
+        let mut pix = PixFormat::zeroed();
+        (pix.width, pix.height, pix.pixelformat) = (width, height, fourcc);
+        let mut format = Format::capture(pix);
+        ioctl(fd, &S_FMT, &mut format)?;
+
+        let mut request = RequestBuffers::zeroed();
+        (request.count, request.type_, request.memory) =
+            (buffers, BUF_TYPE_VIDEO_CAPTURE, MEMORY_MMAP);
+        ioctl(fd, &REQBUFS, &mut request)?;
+        let mut mapped = Vec::new();
+        for index in 0..request.count {
+            let mut buffer = Buffer::mmap_capture(index);
+            ioctl(fd, &QUERYBUF, &mut buffer)?;
+            mapped.push(Mapping::new(
+                &file,
+                buffer.offset(),
+                buffer.length as usize,
+            )?);
+            ioctl(fd, &QBUF, &mut buffer)?;
+        }
+        // Constructed before `STREAMON` so that a failure there still runs
+        // `drop`.
+        let capture = Self { file, buffers: mapped, format: format.pix() };
+        let mut stream = BUF_TYPE_VIDEO_CAPTURE as i32;
+        ioctl(fd, &STREAMON, &mut stream)?;
+        Ok(capture)
+    }
+
+    /// Returns the format the driver chose.
+    pub fn format(&self) -> PixFormat {
+        self.format
+    }
+
+    /// Waits until a frame can be dequeued. Returns `Ok(false)` on timeout
+    /// and `ENODEV` if the device has gone.
+    pub fn wait(&self, timeout_ms: i32) -> io::Result<bool> {
+        wait_readable(self.file.as_raw_fd(), timeout_ms)
+    }
+
+    /// Dequeues a frame, passes it to `read`, and queues its buffer again.
+    /// Returns `Ok(None)` without calling `read` if no frame is ready.
+    ///
+    /// `read` is given `None` for a frame the driver flagged as corrupt.
+    pub fn frame<R>(
+        &mut self,
+        read: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> io::Result<Option<R>> {
+        let fd = self.file.as_raw_fd();
+        let mut buffer = Buffer::mmap_capture(0);
+        match ioctl(fd, &DQBUF, &mut buffer) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+        let intact = buffer.flags & BUF_FLAG_ERROR == 0;
+        // The buffer is dequeued from here until `QBUF`, so the driver is
+        // not writing to it.
+        let data = self
+            .buffers
+            .get(buffer.index as usize)
+            .filter(|_| intact)
+            .map(|mapping| mapping.bytes(buffer.bytesused as usize));
+        let result = read(data);
+        ioctl(fd, &QBUF, &mut buffer)?;
+        Ok(Some(result))
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let mut stream = BUF_TYPE_VIDEO_CAPTURE as i32;
+        let _ = ioctl(self.file.as_raw_fd(), &STREAMOFF, &mut stream);
+    }
+}
+
 /// A driver capture buffer mapped into this process.
-pub struct Mapping {
+struct Mapping {
     ptr: *mut libc::c_void,
     len: usize,
 }
@@ -112,7 +213,7 @@ pub struct Mapping {
 unsafe impl Send for Mapping {}
 
 impl Mapping {
-    pub fn new(file: &File, offset: u32, len: usize) -> io::Result<Self> {
+    fn new(file: &File, offset: u32, len: usize) -> io::Result<Self> {
         // SAFETY: creates a new mapping at an address the kernel chooses. The
         // kernel validates the offset and length.
         let ptr = unsafe {
@@ -135,7 +236,7 @@ impl Mapping {
     ///
     /// Only call this while the buffer is dequeued. While it is queued the
     /// driver may be writing to it.
-    pub fn bytes(&self, used: usize) -> &[u8] {
+    fn bytes(&self, used: usize) -> &[u8] {
         // SAFETY: the mapping is `len` bytes long and lives as long as `self`.
         unsafe {
             std::slice::from_raw_parts(

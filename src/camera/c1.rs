@@ -23,9 +23,10 @@ use std::time::{Duration, Instant};
 use gtk::gio;
 use gtk::gio::prelude::*;
 
-use super::opal::{self, NotRestored, Session};
+use super::opal::{self, NotRestored, Reboots, Session};
 use super::uvc::{self, UvcCamera};
-use super::{Camera, Control, Group, Prompt, depthai};
+use super::{Camera, Control, Error, Group, Prompt, depthai};
+use crate::error::chain;
 use crate::firmware;
 use crate::settings::{SIZES, Settings, WHITE_BALANCE_MAX, WHITE_BALANCE_MIN};
 use crate::usbfs::Device;
@@ -59,7 +60,7 @@ const REVIVALS: u32 = 2;
 /// A session that lasts this long resets the `REVIVALS` count.
 const STEADY_AFTER: Duration = Duration::from_secs(60);
 /// How many times the firmware is loaded when it starts stalled (see
-/// `opal::stalled`).
+/// `opal::Error::Stalled`).
 const START_ATTEMPTS: u32 = 3;
 /// How often the worker checks for commands while servicing a session.
 const COMMAND_POLL: Duration = Duration::from_millis(50);
@@ -164,17 +165,14 @@ impl C1Camera {
         let _ = self.set(UNLOCK, 1);
     }
 
-    fn send(&self, command: Command) -> io::Result<()> {
-        let gone = || io::Error::from_raw_os_error(libc::ENODEV);
-        self.commands
-            .as_ref()
-            .ok_or_else(gone)?
-            .send(command)
-            .map_err(|_| gone())
+    /// Sends `command` to the worker. Fails only if the worker has exited.
+    fn send(&self, command: Command) -> Result<(), Error> {
+        let commands = self.commands.as_ref().ok_or(Error::Unavailable)?;
+        commands.send(command).map_err(|_| Error::Unavailable)
     }
 
     /// Marks the camera busy and tells the worker to unlock it.
-    fn unlock(&mut self, download: bool) -> io::Result<()> {
+    fn unlock(&mut self, download: bool) -> Result<(), Error> {
         self.close_video();
         lock(&self.shared).state = State::Busy(STARTING);
         self.send(Command::Unlock { settings: self.settings, download })
@@ -271,7 +269,7 @@ impl C1Camera {
 }
 
 impl Camera for C1Camera {
-    fn controls(&mut self) -> io::Result<Vec<Control>> {
+    fn controls(&mut self) -> Result<Vec<Control>, Error> {
         self.poll();
         // The UVC device also lists focus and white balance controls, but
         // neither firmware accepts changes through them. Drop them in favour
@@ -303,8 +301,7 @@ impl Camera for C1Camera {
         Ok(controls)
     }
 
-    fn set(&mut self, id: u32, value: i64) -> io::Result<()> {
-        let out_of_range = || io::Error::from_raw_os_error(libc::ERANGE);
+    fn set(&mut self, id: u32, value: i64) -> Result<(), Error> {
         match id {
             UNLOCK => match (value != 0, self.seen) {
                 (true, State::Factory) => match firmware::path() {
@@ -327,15 +324,15 @@ impl Camera for C1Camera {
                 match id {
                     AUTO_FOCUS => self.settings.auto_focus = value != 0,
                     LENS_POSITION => {
-                        self.settings.lens_position =
-                            u8::try_from(value).map_err(|_| out_of_range())?;
+                        self.settings.lens_position = u8::try_from(value)
+                            .map_err(|_| Error::OutOfRange)?;
                     }
                     AUTO_WHITE_BALANCE => {
                         self.settings.auto_white_balance = value != 0
                     }
                     _ => {
-                        self.settings.white_balance =
-                            u16::try_from(value).map_err(|_| out_of_range())?
+                        self.settings.white_balance = u16::try_from(value)
+                            .map_err(|_| Error::OutOfRange)?
                     }
                 }
                 self.unsaved = true;
@@ -343,9 +340,9 @@ impl Camera for C1Camera {
             }
             RESOLUTION => {
                 let height =
-                    u16::try_from(value).map_err(|_| out_of_range())?;
+                    u16::try_from(value).map_err(|_| Error::OutOfRange)?;
                 if !SIZES.iter().any(|size| size.1 == height) {
-                    return Err(out_of_range());
+                    return Err(Error::OutOfRange);
                 }
                 if height == self.settings.resolution {
                     return Ok(());
@@ -362,7 +359,7 @@ impl Camera for C1Camera {
             }
             _ => match &mut self.uvc {
                 Some(uvc) => uvc.set(id, value),
-                None => Err(io::Error::from_raw_os_error(libc::ENODEV)),
+                None => Err(Error::Unavailable),
             },
         }
     }
@@ -462,6 +459,29 @@ fn report(shared: &Mutex<Shared>, message: String) {
 // Worker thread
 // ---------------------------------------------------------------------------
 
+/// Why the camera could not be unlocked, or did not stay unlocked.
+#[derive(Debug, thiserror::Error)]
+enum UnlockError {
+    #[error("there is no home directory to keep the firmware in")]
+    NoDataDirectory,
+    #[error("the firmware download failed")]
+    Download(#[source] firmware::Error),
+    #[error("the firmware file {} cannot be used", path.display())]
+    File {
+        path: PathBuf,
+        #[source]
+        source: firmware::Error,
+    },
+    #[error("no permission to use its USB channel")]
+    Permission,
+    #[error("loading the firmware failed")]
+    Load(#[source] opal::Error),
+    #[error(transparent)]
+    Start(opal::Error),
+    #[error("it stopped answering")]
+    Lost(#[source] opal::Error),
+}
+
 /// How a session ended.
 enum Ended {
     /// The user locked the camera.
@@ -471,7 +491,7 @@ enum Ended {
     /// The firmware has to be reloaded with these settings.
     Restart(Settings),
     /// The session failed. Carries the settings it had.
-    Lost(io::Error, Settings),
+    Lost(opal::Error, Settings),
 }
 
 /// The worker thread's main loop. Returns when the [`C1Camera`] is dropped.
@@ -480,6 +500,9 @@ fn work(
     shared: &Mutex<Shared>,
     cancel: &gio::Cancellable,
 ) {
+    // Lives as long as the thread, so that every reboot request this
+    // backend makes is on one record.
+    let mut reboots = Reboots::new();
     loop {
         // In factory mode there is nothing to do until an unlock is
         // requested.
@@ -488,20 +511,22 @@ fn work(
             Ok(_) => continue,
             Err(_) => return,
         };
-        let ended = run(commands, shared, cancel, settings, download);
+        let ended =
+            run(commands, shared, cancel, &mut reboots, settings, download);
 
         // Whatever happened, do not leave the firmware running.
         if matches!(ended, Ok(Ended::Closed)) || cancel.is_cancelled() {
-            opal::leave_firmware();
+            opal::leave_firmware(&mut reboots);
             return;
         }
         lock(shared).state = State::Busy(RETURNING);
         // Report a failure now. Restoring the factory app takes another 17
         // seconds or more.
         if let Err(error) = &ended {
+            let error = chain(error);
             report(shared, format!("Couldn't unlock the camera: {error}"));
         }
-        if !restore(shared, cancel) {
+        if !restore(shared, cancel, &mut reboots) {
             return;
         }
     }
@@ -514,15 +539,16 @@ fn run(
     commands: &Receiver<Command>,
     shared: &Mutex<Shared>,
     cancel: &gio::Cancellable,
+    reboots: &mut Reboots,
     mut settings: Settings,
     download: bool,
-) -> io::Result<Ended> {
+) -> Result<Ended, UnlockError> {
     let mut revivals = 0;
     loop {
         lock(shared).state = State::Busy(STARTING);
         let began = Instant::now();
         let image = firmware_image(shared, download, cancel, settings.size())?;
-        match unlocked(commands, shared, settings, &image)? {
+        match unlocked(commands, shared, reboots, settings, &image)? {
             // `unlocked` has already handed the camera back.
             Ended::Restart(changed) if !cancel.is_cancelled() => {
                 settings = changed
@@ -534,14 +560,12 @@ fn run(
                     revivals = 0;
                 }
                 if revivals == REVIVALS || cancel.is_cancelled() {
-                    return Err(io::Error::new(
-                        error.kind(),
-                        format!("it stopped answering ({error})"),
-                    ));
+                    return Err(UnlockError::Lost(error));
                 }
                 revivals += 1;
                 eprintln!(
-                    "c1-controller: the camera stopped answering ({error}); starting it again"
+                    "c1-controller: the camera stopped answering ({}); starting it again",
+                    chain(&error)
                 );
                 settings = last;
             }
@@ -555,9 +579,13 @@ fn run(
 ///
 /// The state stays `Busy` until the factory app has been up for a few
 /// seconds, so the camera cannot be unlocked again while it is starting.
-fn restore(shared: &Mutex<Shared>, cancel: &gio::Cancellable) -> bool {
+fn restore(
+    shared: &Mutex<Shared>,
+    cancel: &gio::Cancellable,
+    reboots: &mut Reboots,
+) -> bool {
     let closing = || cancel.is_cancelled();
-    let mut restored = opal::restore_factory_unless(closing);
+    let mut restored = opal::restore_factory_unless(reboots, closing);
     if restored == Err(NotRestored::Restarting) && !closing() {
         // The firmware was rebooted at a bad moment (see
         // `opal::hand_back`). Load it once more and hand it back properly.
@@ -565,7 +593,7 @@ fn restore(shared: &Mutex<Shared>, cancel: &gio::Cancellable) -> bool {
             firmware_image(shared, false, cancel, Settings::default().size())
         {
             lock(shared).state = State::Busy(RETURNING);
-            restored = opal::repair(&image);
+            restored = opal::repair(reboots, &image);
         }
     }
     if closing() {
@@ -595,42 +623,19 @@ fn firmware_image(
     download: bool,
     cancel: &gio::Cancellable,
     size: (u16, u16),
-) -> io::Result<Vec<u8>> {
-    let path = firmware::path().ok_or_else(|| {
-        io::Error::other("no home directory to keep firmware in")
-    })?;
+) -> Result<Vec<u8>, UnlockError> {
+    use firmware::Error::{Missing, WrongBuild};
+
+    let path = firmware::path().ok_or(UnlockError::NoDataDirectory)?;
     let mut loaded = firmware::load(&path);
-    let unusable = |error: &io::Error| {
-        matches!(
-            error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-        )
-    };
-    if download && loaded.as_ref().is_err_and(unusable) {
+    if download && matches!(loaded, Err(Missing | WrongBuild)) {
         lock(shared).state = State::Busy(DOWNLOADING);
-        firmware::download(&path, cancel).map_err(|error| {
-            match error.kind() {
-                io::ErrorKind::InvalidData => io::Error::other(
-                    "the download was not the expected firmware",
-                ),
-                _ => io::Error::other(format!(
-                    "the firmware download failed ({error})"
-                )),
-            }
-        })?;
+        firmware::download(&path, cancel).map_err(UnlockError::Download)?;
         lock(shared).state = State::Busy(STARTING);
         loaded = firmware::load(&path);
     }
-    let mut firmware = loaded.map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound => io::Error::other(format!(
-            "the firmware file is missing ({})",
-            path.display()
-        )),
-        io::ErrorKind::InvalidData => io::Error::other(
-            "the firmware file is not the build this app supports",
-        ),
-        _ => error,
-    })?;
+    let mut firmware =
+        loaded.map_err(|source| UnlockError::File { path, source })?;
     depthai::patch_frame_sizes(&mut firmware, size);
     Ok(depthai::boot_image(&firmware))
 }
@@ -640,44 +645,56 @@ fn firmware_image(
 fn unlocked(
     commands: &Receiver<Command>,
     shared: &Mutex<Shared>,
+    reboots: &mut Reboots,
     settings: Settings,
     image: &[u8],
-) -> io::Result<Ended> {
-    let (device, mut session) = start(image, &settings)?;
+) -> Result<Ended, UnlockError> {
+    let (device, mut session) = start(reboots, image, &settings)?;
     lock(shared).state = State::Unlocked;
     if device.speed < USB3 {
         report(shared, SLOW_LINK.into());
     }
     let ended = service(commands, &mut session);
-    // Hand back with a stream running however the session ended (see
-    // `opal::hand_back`).
-    opal::hand_back(&device, Some(&mut session));
+    match &ended {
+        // The firmware has restarted by itself, so there is nothing to
+        // hand back, and a reboot request now could reach it part-way
+        // through (see `opal::Reboots`).
+        Err(error) if error.disconnected() => reboots.gone(&device),
+        // Otherwise hand back with a stream running, however the session
+        // ended (see `opal::hand_back`).
+        _ => opal::hand_back(reboots, &device, Some(&mut session)),
+    }
     Ok(ended.unwrap_or_else(|error| Ended::Lost(error, session.settings())))
 }
 
 /// Loads the firmware and starts a session, reloading if the firmware
 /// starts stalled.
-fn start(image: &[u8], settings: &Settings) -> io::Result<(Device, Session)> {
+fn start(
+    reboots: &mut Reboots,
+    image: &[u8],
+    settings: &Settings,
+) -> Result<(Device, Session), UnlockError> {
     let mut attempt = 1;
     loop {
-        let device =
-            opal::load_firmware(image).map_err(|error| match error.kind() {
-                io::ErrorKind::PermissionDenied => {
-                    io::Error::other("no permission to use its USB channel")
-                }
-                _ => opal::context("loading the firmware", error),
-            })?;
+        let device = opal::load_firmware(reboots, image).map_err(|error| {
+            if error.permission_denied() {
+                UnlockError::Permission
+            } else {
+                UnlockError::Load(error)
+            }
+        })?;
         match Session::start(&device, settings) {
-            Err(error) if opal::stalled(&error) && attempt < START_ATTEMPTS => {
+            Ok(session) => return Ok((device, session)),
+            Err(error @ opal::Error::Stalled) if attempt < START_ATTEMPTS => {
                 eprintln!(
                     "c1-controller: {error} (attempt {attempt}); loading it again"
                 );
                 attempt += 1;
                 // `load_firmware` intercepts the bootloader, so the factory
                 // app does not start in between.
-                let _ = opal::reboot_to_bootloader(&device);
+                let _ = opal::reboot_to_bootloader(reboots, &device);
             }
-            started => return started.map(|session| (device, session)),
+            Err(error) => return Err(UnlockError::Start(error)),
         }
     }
 }
@@ -686,7 +703,7 @@ fn start(image: &[u8], settings: &Settings) -> io::Result<(Device, Session)> {
 fn service(
     commands: &Receiver<Command>,
     session: &mut Session,
-) -> io::Result<Ended> {
+) -> Result<Ended, opal::Error> {
     loop {
         session.idle(COMMAND_POLL)?;
         // Nothing reads the firmware's log outside tests.

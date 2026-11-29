@@ -1,5 +1,6 @@
 mod camera;
 mod convert;
+mod error;
 mod firmware;
 mod preview;
 mod settings;

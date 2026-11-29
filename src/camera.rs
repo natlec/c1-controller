@@ -135,6 +135,20 @@ impl Control {
     }
 }
 
+/// Why a [`Camera`] could not be opened, read or changed.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("the value is out of range")]
+    OutOfRange,
+    #[error("the control cannot be changed at the moment")]
+    Disabled,
+    /// The camera has no video device at the moment, or has gone.
+    #[error("the camera is not available")]
+    Unavailable,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
 /// A connected camera.
 ///
 /// Methods are called on the UI thread and must return within a few
@@ -144,9 +158,9 @@ impl Control {
 pub trait Camera {
     /// Returns every control with its current value. Called again after each
     /// change, because changing one control can enable or disable another.
-    fn controls(&mut self) -> io::Result<Vec<Control>>;
+    fn controls(&mut self) -> Result<Vec<Control>, Error>;
 
-    fn set(&mut self, id: u32, value: i64) -> io::Result<()>;
+    fn set(&mut self, id: u32, value: i64) -> Result<(), Error>;
 
     /// Returns the V4L2 device to capture video from, if there is one.
     fn video_device(&self) -> Option<&Path>;
@@ -237,7 +251,7 @@ pub fn discover() -> Vec<CameraInfo> {
     found
 }
 
-pub fn open(info: &CameraInfo) -> io::Result<Box<dyn Camera>> {
+pub fn open(info: &CameraInfo) -> Result<Box<dyn Camera>, Error> {
     Ok(match &info.source {
         Source::Opal => {
             let mut camera = c1::C1Camera::open()?;

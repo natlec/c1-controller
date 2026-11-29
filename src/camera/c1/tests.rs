@@ -36,7 +36,7 @@ fn wait(
 /// Opens the camera once it is settled in its factory app. The user's saved
 /// settings are neither read nor written.
 fn open() -> C1Camera {
-    opal::restore_factory()
+    opal::restore_factory(&mut Reboots::new())
         .expect("the camera is not settled in its factory mode");
     let mut camera = C1Camera::open().unwrap();
     camera.settings_path = None;
@@ -76,7 +76,7 @@ fn unlock(camera: &mut C1Camera) {
 /// Ends a hardware test: the camera has to return to its factory app and stay
 /// on the bus.
 fn finish(start: Instant) {
-    let restored = opal::restore_factory();
+    let restored = opal::restore_factory(&mut Reboots::new());
     eprintln!(
         "+{:.2} s: factory app: {restored:x?}",
         start.elapsed().as_secs_f32()
@@ -390,10 +390,12 @@ fn starting_up_takes_over_firmware_a_killed_app_left_running() {
     let mut image = firmware::load(&path)
         .expect("firmware file missing or not the pinned build");
     depthai::patch_frame_sizes(&mut image, (1920, 1080));
-    opal::restore_factory()
+    let mut reboots = Reboots::new();
+    opal::restore_factory(&mut reboots)
         .expect("the camera is not settled in its factory mode");
-    let device = opal::load_firmware(&depthai::boot_image(&image))
-        .expect("the firmware did not load");
+    let device =
+        opal::load_firmware(&mut reboots, &depthai::boot_image(&image))
+            .expect("the firmware did not load");
     let mut session = Session::start(&device, &Settings::default())
         .expect("the pipeline did not start");
     // Start and stop a stream, as normal use would have.
@@ -404,9 +406,9 @@ fn starting_up_takes_over_firmware_a_killed_app_left_running() {
         let node = uvc::discover()
             .into_iter()
             .find(|(name, _)| name.contains(opal::VIDEO_NAME));
-        stream = stream.or_else(|| uvc::Stream::start(&node?.1).ok());
+        stream = stream.or_else(|| uvc::stream(&node?.1).ok());
     }
-    assert!(stream.expect("no video stream").has_frame());
+    assert!(stream.expect("no video stream").wait(0).unwrap());
     session.idle(Duration::from_secs(2)).unwrap();
     // Drop the session without handing the camera back, as a kill does.
     drop(session);
@@ -434,7 +436,7 @@ fn starting_up_takes_over_firmware_a_killed_app_left_running() {
 /// application's preview does. Follows a change of device after `LAG`, which
 /// approximates the window's polling delay.
 struct Viewer {
-    stream: Option<(PathBuf, uvc::Stream)>,
+    stream: Option<(PathBuf, crate::v4l2::Capture)>,
     /// When the camera's video device was first seen to differ from the one
     /// being streamed.
     changed: Option<Instant>,
@@ -456,14 +458,14 @@ impl Viewer {
                 self.stream = None;
                 self.changed = None;
                 self.stream = device.and_then(|path| {
-                    Some((path.to_path_buf(), uvc::Stream::start(path).ok()?))
+                    Some((path.to_path_buf(), uvc::stream(path).ok()?))
                 });
             }
         } else {
             self.changed = None;
         }
-        if let Some((_, stream)) = &self.stream {
-            while stream.skip_frame() {
+        if let Some((_, stream)) = &mut self.stream {
+            while stream.frame(|_| ()).is_ok_and(|frame| frame.is_some()) {
                 self.frames += 1;
             }
         }
@@ -704,7 +706,7 @@ fn a_failed_unlock_is_reported_handed_back_and_can_be_tried_again() {
         began.elapsed().as_secs_f32()
     );
     assert!(
-        error.contains("connecting to the firmware")
+        error.contains("could not connect to the firmware")
             && error.contains("os error 108"),
         "{error}"
     );
@@ -779,7 +781,7 @@ fn quitting_is_quick_whatever_the_camera_is_doing() {
     finish(start);
 }
 
-/// Injects stalled firmware starts (see `opal::stalled`). A single stalled
+/// Injects stalled firmware starts (see `opal::Error::Stalled`). A single stalled
 /// start has to be retried without an error reaching the user. Firmware that
 /// stalls on every attempt has to be reported, with the camera left in its
 /// factory app. Filter: `stalled_start`. About 65 s.
@@ -880,7 +882,7 @@ fn a_camera_that_restarts_itself_is_started_again() {
     let restart = || {
         let (stage, device) = opal::find().expect("no camera");
         assert_eq!(stage, opal::Stage::Firmware);
-        opal::reboot_to_bootloader(&device).unwrap();
+        opal::reboot_to_bootloader(&mut Reboots::new(), &device).unwrap();
     };
     for round in 1..=REVIVALS {
         restart();

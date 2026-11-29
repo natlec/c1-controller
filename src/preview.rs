@@ -136,8 +136,20 @@ impl Drop for Preview {
     }
 }
 
-fn explain(err: &io::Error) -> String {
-    match err.raw_os_error() {
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error("the camera refused this format")]
+    FormatRefused,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+fn explain(err: &Error) -> String {
+    let code = match err {
+        Error::Io(err) => err.raw_os_error(),
+        Error::FormatRefused => None,
+    };
+    match code {
         Some(libc::EBUSY) => {
             "The camera is in use by another app.\nControls still work.".into()
         }
@@ -153,86 +165,51 @@ fn capture(
     stop: &AtomicBool,
     pending: &AtomicBool,
     tx: &mpsc::UnboundedSender<Event>,
-) -> io::Result<()> {
-    let file = v4l2::open(path)?;
-    let fd = file.as_raw_fd();
-
-    let mut pix = v4l2::PixFormat::zeroed();
-    pix.width = mode.width;
-    pix.height = mode.height;
-    pix.pixelformat = mode.fourcc;
-    let mut format = v4l2::Format::capture(pix);
-    v4l2::ioctl(fd, &v4l2::S_FMT, &mut format)?;
-    let pix = format.pix();
+) -> Result<(), Error> {
+    const BUFFERS: u32 = 3;
+    let mut capture = v4l2::Capture::start(
+        path,
+        mode.fourcc,
+        (mode.width, mode.height),
+        BUFFERS,
+    )?;
+    let pix = capture.format();
     if pix.pixelformat != mode.fourcc {
-        return Err(io::Error::other("the camera refused this format"));
+        return Err(Error::FormatRefused);
     }
-
-    let mut request = v4l2::RequestBuffers::zeroed();
-    request.count = 3;
-    request.type_ = v4l2::BUF_TYPE_VIDEO_CAPTURE;
-    request.memory = v4l2::MEMORY_MMAP;
-    v4l2::ioctl(fd, &v4l2::REQBUFS, &mut request)?;
-
-    let mut buffers = Vec::new();
-    for index in 0..request.count {
-        let mut buffer = v4l2::Buffer::mmap_capture(index);
-        v4l2::ioctl(fd, &v4l2::QUERYBUF, &mut buffer)?;
-        buffers.push(v4l2::Mapping::new(
-            &file,
-            buffer.offset(),
-            buffer.length as usize,
-        )?);
-        v4l2::ioctl(fd, &v4l2::QBUF, &mut buffer)?;
-    }
-
-    let mut stream = v4l2::BUF_TYPE_VIDEO_CAPTURE as i32;
-    v4l2::ioctl(fd, &v4l2::STREAMON, &mut stream)?;
 
     let matrix = convert::Matrix::for_format(&pix);
     let step = if pix.width > FULL_SIZE_LIMIT { 2 } else { 1 };
     let (width, height, stride) =
         (pix.width as usize, pix.height as usize, pix.bytesperline as usize);
+    let convert = |data: &[u8]| match pix.pixelformat {
+        v4l2::PIX_FMT_NV12 => {
+            convert::nv12(data, width, height, stride, step, &matrix)
+                .map(texture)
+        }
+        v4l2::PIX_FMT_YUYV => {
+            convert::yuyv(data, width, height, stride, step, &matrix)
+                .map(texture)
+        }
+        _ => gdk::Texture::from_bytes(&glib::Bytes::from(data)).ok(),
+    };
 
     while !stop.load(Ordering::Acquire) {
-        if !v4l2::wait_readable(fd, 100)? {
+        if !capture.wait(100)? {
             continue;
         }
-        let mut buffer = v4l2::Buffer::mmap_capture(0);
-        match v4l2::ioctl(fd, &v4l2::DQBUF, &mut buffer) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(e) => return Err(e),
-        }
-
-        let usable = buffer.flags & v4l2::BUF_FLAG_ERROR == 0
-            && !pending.load(Ordering::Acquire);
-        if let (true, Some(mapping)) =
-            (usable, buffers.get(buffer.index as usize))
-        {
-            let data = mapping.bytes(buffer.bytesused as usize);
-            let texture = match pix.pixelformat {
-                v4l2::PIX_FMT_NV12 => {
-                    convert::nv12(data, width, height, stride, step, &matrix)
-                        .map(texture)
-                }
-                v4l2::PIX_FMT_YUYV => {
-                    convert::yuyv(data, width, height, stride, step, &matrix)
-                        .map(texture)
-                }
-                _ => gdk::Texture::from_bytes(&glib::Bytes::from(data)).ok(),
-            };
-            if let Some(texture) = texture {
-                pending.store(true, Ordering::Release);
-                if tx.unbounded_send(Event::Frame(texture)).is_err() {
-                    break;
-                }
+        // A frame is dropped if it is corrupt or the UI thread has not
+        // displayed the previous one.
+        let texture = capture.frame(|data| {
+            data.filter(|_| !pending.load(Ordering::Acquire)).and_then(convert)
+        })?;
+        if let Some(texture) = texture.flatten() {
+            pending.store(true, Ordering::Release);
+            if tx.unbounded_send(Event::Frame(texture)).is_err() {
+                break;
             }
         }
-        v4l2::ioctl(fd, &v4l2::QBUF, &mut buffer)?;
     }
-
-    let _ = v4l2::ioctl(fd, &v4l2::STREAMOFF, &mut stream);
     Ok(())
 }
 

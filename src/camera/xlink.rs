@@ -40,6 +40,33 @@ impl Transport for Pipe {
     }
 }
 
+/// Why an exchange with the device failed.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("USB transfer failed")]
+    Usb(#[source] io::Error),
+    #[error("the device did not answer in time")]
+    TimedOut,
+    #[error("the device refused the request")]
+    Refused,
+    #[error("the device sent a message that cannot be parsed")]
+    Malformed,
+    #[error("every stream number is in use")]
+    NoFreeStream,
+    #[error("the payload is too large for one message")]
+    TooLong,
+}
+
+impl From<io::Error> for Error {
+    /// A [`Transport`] reports a timeout as `ErrorKind::TimedOut`.
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::TimedOut => Error::TimedOut,
+            _ => Error::Usb(error),
+        }
+    }
+}
+
 const HEADER_LENGTH: usize = 84;
 /// Offset and size of the NUL-padded stream name in a header.
 const NAME_OFFSET: usize = 8;
@@ -166,7 +193,7 @@ pub struct Link<T = Pipe> {
 impl<T: Transport> Link<T> {
     /// Creates a link and checks that the device answers a ping within
     /// `timeout`.
-    pub fn connect(pipe: T, timeout: Duration) -> io::Result<Self> {
+    pub fn connect(pipe: T, timeout: Duration) -> Result<Self, Error> {
         let now = Instant::now();
         let mut link = Self {
             pipe,
@@ -184,8 +211,8 @@ impl<T: Transport> Link<T> {
 
     /// Opens a named stream, or joins it if it already exists, and returns
     /// its number.
-    pub fn open_stream(&mut self, name: &str, size: u32) -> io::Result<u32> {
-        let number = self.stream_number(name).ok_or_else(refused)?;
+    pub fn open_stream(&mut self, name: &str, size: u32) -> Result<u32, Error> {
+        let number = self.stream_number(name).ok_or(Error::NoFreeStream)?;
         // Record the number before sending the request. The device can
         // create streams of its own while the request is in flight, and
         // those must not be allocated the same number.
@@ -198,7 +225,7 @@ impl<T: Transport> Link<T> {
         };
         let response = self.exchange(request, &[], Duration::from_secs(3))?;
         if response.flags & ACKNOWLEDGED == 0 {
-            return Err(refused());
+            return Err(Error::Refused);
         }
         self.name_stream(name, response.stream);
         Ok(response.stream)
@@ -211,13 +238,12 @@ impl<T: Transport> Link<T> {
         stream: u32,
         data: &[u8],
         timeout: Duration,
-    ) -> io::Result<()> {
-        let size = u32::try_from(data.len())
-            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    ) -> Result<(), Error> {
+        let size = u32::try_from(data.len()).map_err(|_| Error::TooLong)?;
         let request = Header { stream, size, ..Header::new(WRITE) };
         let response = self.exchange(request, data, timeout)?;
         if response.flags & ACKNOWLEDGED == 0 {
-            return Err(refused());
+            return Err(Error::Refused);
         }
         Ok(())
     }
@@ -226,7 +252,7 @@ impl<T: Transport> Link<T> {
     ///
     /// After this the device restarts itself unless the watchdog is fed
     /// every `FEED_INTERVAL`, which [`Link::idle`] and [`Link::read`] do.
-    pub fn open_watchdog(&mut self, size: u32) -> io::Result<()> {
+    pub fn open_watchdog(&mut self, size: u32) -> Result<(), Error> {
         let stream = self.open_stream(WATCHDOG_STREAM, size)?;
         self.watchdog = Some(stream);
         self.fed = Instant::now();
@@ -235,7 +261,7 @@ impl<T: Transport> Link<T> {
 
     /// Services the link for `duration`: answers requests from the device
     /// and feeds the watchdog.
-    pub fn idle(&mut self, duration: Duration) -> io::Result<()> {
+    pub fn idle(&mut self, duration: Duration) -> Result<(), Error> {
         let deadline = Instant::now() + duration;
         while Instant::now() < deadline {
             self.pump(deadline)?;
@@ -249,7 +275,7 @@ impl<T: Transport> Link<T> {
         &mut self,
         stream: u32,
         timeout: Duration,
-    ) -> io::Result<Vec<u8>> {
+    ) -> Result<Vec<u8>, Error> {
         let deadline = Instant::now() + timeout;
         loop {
             let queued =
@@ -260,7 +286,7 @@ impl<T: Transport> Link<T> {
                 return Ok(data);
             }
             if Instant::now() >= deadline {
-                return Err(io::ErrorKind::TimedOut.into());
+                return Err(Error::TimedOut);
             }
             self.pump(deadline)?;
         }
@@ -281,7 +307,7 @@ impl<T: Transport> Link<T> {
     /// Feeds the watchdog if it is due. Otherwise handles at most one
     /// message from the device, waiting until `deadline` or the next feed,
     /// whichever is sooner.
-    fn pump(&mut self, deadline: Instant) -> io::Result<()> {
+    fn pump(&mut self, deadline: Instant) -> Result<(), Error> {
         let mut until = deadline;
         if let Some(stream) = self.watchdog {
             let due = self.fed + FEED_INTERVAL;
@@ -295,7 +321,7 @@ impl<T: Transport> Link<T> {
             Ok(header) if header.kind < RESPONSE => self.answer(header),
             // A response whose request has already timed out.
             Ok(_) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(()),
+            Err(Error::TimedOut) => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -307,7 +333,7 @@ impl<T: Transport> Link<T> {
         mut request: Header,
         payload: &[u8],
         timeout: Duration,
-    ) -> io::Result<Header> {
+    ) -> Result<Header, Error> {
         request.id = self.take_id();
         self.send(&request, payload, timeout)?;
         let deadline = Instant::now() + timeout;
@@ -326,7 +352,7 @@ impl<T: Transport> Link<T> {
         header: &Header,
         payload: &[u8],
         timeout: Duration,
-    ) -> io::Result<()> {
+    ) -> Result<(), Error> {
         self.pipe.write(&header.encode(), SEND_TIMEOUT)?;
         if !payload.is_empty() {
             self.pipe.write(payload, timeout.max(SEND_TIMEOUT))?;
@@ -334,17 +360,17 @@ impl<T: Transport> Link<T> {
         Ok(())
     }
 
-    fn send_header(&mut self, header: &Header) -> io::Result<()> {
+    fn send_header(&mut self, header: &Header) -> Result<(), Error> {
         self.send(header, &[], SEND_TIMEOUT)
     }
 
     /// Reads and validates the next header.
-    fn read_header(&mut self, deadline: Instant) -> io::Result<Header> {
+    fn read_header(&mut self, deadline: Instant) -> Result<Header, Error> {
         let mut bytes = [0; HEADER_LENGTH];
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
+                return Err(Error::TimedOut);
             }
             // A transfer shorter than a header is a zero-length packet
             // terminating an earlier transfer.
@@ -358,14 +384,14 @@ impl<T: Transport> Link<T> {
             let known = (0..=LAST_KIND).contains(&header.kind)
                 && header.kind != RESPONSE - 1;
             if !known || (header.kind == WRITE && header.size > MAX_PAYLOAD) {
-                return Err(io::ErrorKind::InvalidData.into());
+                return Err(Error::Malformed);
             }
             return Ok(header);
         }
     }
 
     /// Answers a request from the device.
-    fn answer(&mut self, request: Header) -> io::Result<()> {
+    fn answer(&mut self, request: Header) -> Result<(), Error> {
         let mut reply = Header::response_to(&request);
         match request.kind {
             WRITE => {
@@ -407,7 +433,11 @@ impl<T: Transport> Link<T> {
     }
 
     /// Handles a payload the device wrote to `stream`.
-    fn accept_payload(&mut self, stream: u32, data: Vec<u8>) -> io::Result<()> {
+    fn accept_payload(
+        &mut self,
+        stream: u32,
+        data: Vec<u8>,
+    ) -> Result<(), Error> {
         match self.stream_name(stream) {
             Some(TIMESYNC_STREAM) => {
                 // The device is asking for the host's time. It needs a
@@ -445,7 +475,7 @@ impl<T: Transport> Link<T> {
         }
     }
 
-    fn read_payload(&mut self, size: u32) -> io::Result<Vec<u8>> {
+    fn read_payload(&mut self, size: u32) -> Result<Vec<u8>, Error> {
         // `read_header` has checked `size` against `MAX_PAYLOAD`.
         let mut data = vec![0; size as usize];
         let mut filled = 0;
@@ -500,10 +530,6 @@ fn printable(data: &[u8]) -> String {
         line.push_str(&String::from_utf8_lossy(word));
     }
     line
-}
-
-fn refused() -> io::Error {
-    io::Error::from_raw_os_error(libc::ECONNREFUSED)
 }
 
 #[cfg(test)]
@@ -643,7 +669,7 @@ mod tests {
         }
         let error =
             Link::connect(Mute, Duration::from_millis(20)).err().unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(matches!(error, Error::TimedOut), "{error:?}");
     }
 
     /// Regression test. The firmware creates streams of its own while the host
@@ -715,10 +741,8 @@ mod tests {
         // for `Link::read`.
         assert_eq!(device.heard(WRITE + RESPONSE).len(), 1);
         assert_eq!(device.heard(READ_RELEASE).len(), 1);
-        assert_eq!(
-            link.read(control, Duration::from_millis(10)).unwrap_err().kind(),
-            io::ErrorKind::TimedOut
-        );
+        let error = link.read(control, Duration::from_millis(10)).unwrap_err();
+        assert!(matches!(error, Error::TimedOut), "{error:?}");
     }
 
     #[test]
@@ -772,10 +796,9 @@ mod tests {
             header.size = size;
             device.say(&header);
             let error = link.idle(Duration::from_millis(20)).unwrap_err();
-            assert_eq!(
-                error.kind(),
-                io::ErrorKind::InvalidData,
-                "kind {kind}, size {size}"
+            assert!(
+                matches!(error, Error::Malformed),
+                "kind {kind}, size {size}: {error:?}"
             );
         }
         // A payload of exactly `MAX_PAYLOAD` is accepted.
@@ -817,7 +840,7 @@ mod tests {
         let mut link = Link::connect(Refusing(&device), SOON).unwrap();
         let stream = link.open_stream("control", 64).unwrap();
         let error = link.write(stream, b"x", SOON).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::ECONNREFUSED));
+        assert!(matches!(error, Error::Refused), "{error:?}");
     }
 
     #[test]
@@ -878,10 +901,8 @@ mod tests {
         assert_eq!(replies.len() as u32, MAX_STREAMS + 8);
         assert_eq!(link.streams.len() as u32, MAX_STREAMS);
         // The host cannot open a stream either once the table is full.
-        assert_eq!(
-            link.open_stream("one-more", 64).unwrap_err().raw_os_error(),
-            Some(libc::ECONNREFUSED)
-        );
+        let error = link.open_stream("one-more", 64).unwrap_err();
+        assert!(matches!(error, Error::NoFreeStream), "{error:?}");
         // An existing stream can still be joined.
         assert_eq!(link.open_stream("stream-3", 64).unwrap(), 3);
 

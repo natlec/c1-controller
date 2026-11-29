@@ -16,6 +16,7 @@ soup = { version = "0.9.0", package = "soup3" }
 lzma-rs = "0.3.0"
 glib-unix = "0.22.8"
 ksni = { version = "0.3.8", default-features = false, features = ["blocking", "async-io"] }
+thiserror = "2.0.21"
 
 [profile.release]
 opt-level = 2
