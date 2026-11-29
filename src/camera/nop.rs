@@ -1,9 +1,9 @@
-//! libnop, the encoding the DepthAI firmware reads its messages and node
-//! properties in: a prefix byte, then a little-endian value in the smallest
-//! form that holds it.
+//! An encoder for libnop, the serialization DepthAI firmware uses for messages
+//! and node properties.
 //!
-//! Follows c1-tune by Ryan Kirkman (MIT licence); the tests use its
-//! reference bytes.
+//! Each value is a prefix byte followed by a little-endian payload, using the
+//! smallest encoding that holds the value. Follows c1-tune by Ryan Kirkman (MIT
+//! licence) and is tested against its reference bytes.
 
 pub fn uint(out: &mut Vec<u8>, value: u64) {
     if let Ok(v) = u8::try_from(value) {
@@ -56,12 +56,12 @@ pub fn string(out: &mut Vec<u8>, value: &str) {
     out.extend_from_slice(value.as_bytes());
 }
 
-/// The header of a structure; its members follow.
+/// Encodes a structure header. The caller encodes the `members` that follow.
 pub fn structure(out: &mut Vec<u8>, members: u8) {
     out.extend_from_slice(&[0xb9, members]);
 }
 
-/// A map from integers to integers.
+/// Encodes a map from integers to integers.
 pub fn int_map(out: &mut Vec<u8>, entries: &[(i64, i64)]) {
     out.push(0xbb);
     uint(out, entries.len() as u64);

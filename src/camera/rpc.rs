@@ -1,9 +1,9 @@
-//! Remote procedure calls to the DepthAI firmware: msgpack, encoded the way
-//! the firmware's own host library does it, so requests are byte-for-byte
-//! what it has been tested with.
+//! RPC requests to the DepthAI firmware.
 //!
-//! Follows c1-tune by Ryan Kirkman (MIT licence); the tests use its
-//! reference bytes.
+//! Requests are msgpack, encoded exactly as the firmware's own host library
+//! (nlohmann::json) encodes them, so that every request is byte-identical to
+//! one the firmware has been used with. Follows c1-tune by Ryan Kirkman (MIT
+//! licence) and is tested against its reference bytes.
 
 use std::collections::BTreeMap;
 
@@ -13,13 +13,13 @@ pub enum Value {
     Null,
     Bool(bool),
     Int(i64),
-    /// Written as 32 bits when that loses nothing.
+    /// Encoded as a 32-bit float when that is exact, otherwise 64-bit.
     Float(f64),
     Str(String),
     Array(Vec<Value>),
-    /// Keys are written in byte order.
+    /// Encoded with keys in byte order.
     Map(BTreeMap<&'static str, Value>),
-    /// Bytes that are already msgpack.
+    /// Bytes that are already valid msgpack, emitted as they are.
     Raw(Vec<u8>),
 }
 
@@ -110,8 +110,9 @@ fn string(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(text.as_bytes());
 }
 
-/// Element count of an array or map. Nothing this program sends comes near
-/// the 65535 that the two-byte form holds.
+/// Encodes the element count of an array or map. `short` and `long` are the
+/// type bytes for the one-byte and three-byte forms. No request has more than
+/// 65535 elements, the limit of the latter.
 fn length(out: &mut Vec<u8>, count: usize, short: u8, long: u8) {
     if count < 16 {
         out.push(short | count as u8);
@@ -121,7 +122,7 @@ fn length(out: &mut Vec<u8>, count: usize, short: u8, long: u8) {
     }
 }
 
-/// A call to the firmware function `name`.
+/// Encodes a call to the firmware function `name`.
 pub fn request(name: &str, arguments: Vec<Value>) -> Vec<u8> {
     let mut function = vec![0xcf];
     function.extend_from_slice(&hash(name).to_be_bytes());
@@ -131,18 +132,25 @@ pub fn request(name: &str, arguments: Vec<Value>) -> Vec<u8> {
         Value::Array(arguments)
     };
     let mut out = Vec::new();
-    Value::Array(vec![Value::Int(1), Value::Int(1), Value::Raw(function), arguments]).encode(&mut out);
+    Value::Array(vec![
+        Value::Int(1),
+        Value::Int(1),
+        Value::Raw(function),
+        arguments,
+    ])
+    .encode(&mut out);
     out
 }
 
-/// Functions are identified by a hash of their name.
+/// The firmware identifies functions by this hash of their name.
 fn hash(name: &str) -> u64 {
     name.bytes().fold(1125899906842597, |hash, byte| {
         hash.wrapping_mul(31).wrapping_add(byte.into())
     })
 }
 
-/// Whether a reply reports success: an array starting `[1, 2, 1, …]`.
+/// Returns whether a reply reports success: an array beginning `[1, 2, 1,
+/// ...]`.
 pub fn succeeded(reply: &[u8]) -> bool {
     matches!(reply, [0x93 | 0x94, _, _, 0x01, ..])
 }
@@ -160,7 +168,10 @@ mod tests {
     fn integers_and_floats_match_reference() {
         let mut out = Vec::new();
         let values = [-1, -33, 255, 65536].map(Value::Int).into_iter();
-        Value::Array(values.chain([Value::Float(0.1), Value::Float(30.0)]).collect()).encode(&mut out);
+        Value::Array(
+            values.chain([Value::Float(0.1), Value::Float(30.0)]).collect(),
+        )
+        .encode(&mut out);
         let expected = [
             &[0x96][..],
             &[0xff],

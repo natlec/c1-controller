@@ -1,9 +1,9 @@
-//! The small part of the kernel's V4L2 interface this app needs.
+//! Bindings for the subset of V4L2 the application uses.
 //!
-//! Every `unsafe` block that talks to the kernel lives in this file. Each
-//! request is a typed constant ([`Req<T>`]) whose number is derived from the
-//! size of `T`, so a request can only be issued with the struct it belongs
-//! to. The layouts are checked against the kernel headers in the tests below.
+//! All `unsafe` code for V4L2 is in this file. Each ioctl is a typed constant
+//! ([`Req<T>`]) whose request number is derived from the size of `T`, so a
+//! request can only be issued with its own argument type. The tests check the
+//! numbers and struct layouts against values from the kernel headers.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -12,27 +12,31 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-/// Plain kernel structs: integers only, valid when zeroed.
+/// Marks a kernel struct for which the all-zero bit pattern is valid.
 ///
 /// # Safety
-/// Implement only for `#[repr(C)]` types for which all-zero bytes are valid.
+///
+/// Implement only for `#[repr(C)]` types made up of integers.
 pub unsafe trait Pod: Sized {
     fn zeroed() -> Self {
-        // SAFETY: guaranteed by the trait contract.
+        // SAFETY: the trait contract guarantees all-zero is a valid value.
         unsafe { std::mem::zeroed() }
     }
 }
 
 pub struct Req<T>(u32, PhantomData<T>);
 
-// Direction bits as used on x86, ARM and RISC-V.
+// ioctl direction bits (`_IOC_WRITE`, `_IOC_READ`) on x86, ARM and RISC-V.
 const WRITE: u32 = 1;
 const READ: u32 = 2;
 
 impl<T> Req<T> {
     const fn new(dir: u32, nr: u32) -> Self {
         Req(
-            (dir << 30) | ((std::mem::size_of::<T>() as u32) << 16) | ((b'V' as u32) << 8) | nr,
+            (dir << 30)
+                | ((std::mem::size_of::<T>() as u32) << 16)
+                | ((b'V' as u32) << 8)
+                | nr,
             PhantomData,
         )
     }
@@ -53,12 +57,12 @@ pub const QUERYCTRL: Req<QueryCtrl> = Req::new(READ | WRITE, 36);
 pub const QUERYMENU: Req<QueryMenu> = Req::new(READ | WRITE, 37);
 pub const ENUM_FRAMESIZES: Req<FrmSizeEnum> = Req::new(READ | WRITE, 74);
 
-/// Issue one ioctl, retrying if a signal interrupts it.
+/// Issues an ioctl, retrying on `EINTR`.
 pub fn ioctl<T>(fd: RawFd, req: &Req<T>, arg: &mut T) -> io::Result<()> {
     loop {
-        // SAFETY: `req` was built for `T`, so the kernel reads and writes
-        // exactly `size_of::<T>()` bytes behind a valid, exclusive pointer.
-        let r = unsafe { libc::ioctl(fd, req.0 as _, arg as *mut T) };
+        // SAFETY: `req` was constructed for `T`, so the kernel reads and writes
+        // exactly `size_of::<T>()` bytes through a valid, exclusive pointer.
+        let r = unsafe { libc::ioctl(fd, req.0.into(), arg as *mut T) };
         if r != -1 {
             return Ok(());
         }
@@ -69,8 +73,7 @@ pub fn ioctl<T>(fd: RawFd, req: &Req<T>, arg: &mut T) -> io::Result<()> {
     }
 }
 
-/// Open a video device node without blocking and without becoming its
-/// controlling terminal.
+/// Opens a video device read-write and non-blocking.
 pub fn open(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -79,14 +82,11 @@ pub fn open(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Wait until the device has a frame ready. `Ok(false)` means timeout.
+/// Waits until a frame can be dequeued. Returns `Ok(false)` on timeout and
+/// `ENODEV` if the device has gone.
 pub fn wait_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one valid pollfd, count of one.
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: `pfd` points to one valid `pollfd` and the count is one.
     let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
     if r < 0 {
         let err = io::Error::last_os_error();
@@ -102,7 +102,7 @@ pub fn wait_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
     Ok(r > 0)
 }
 
-/// A capture buffer shared with the kernel.
+/// A driver capture buffer mapped into this process.
 pub struct Mapping {
     ptr: *mut libc::c_void,
     len: usize,
@@ -113,8 +113,8 @@ unsafe impl Send for Mapping {}
 
 impl Mapping {
     pub fn new(file: &File, offset: u32, len: usize) -> io::Result<Self> {
-        // SAFETY: a fresh shared mapping of a driver buffer; the kernel
-        // validates offset and length.
+        // SAFETY: creates a new mapping at an address the kernel chooses. The
+        // kernel validates the offset and length.
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -122,7 +122,7 @@ impl Mapping {
                 libc::PROT_READ,
                 libc::MAP_SHARED,
                 file.as_raw_fd(),
-                offset as libc::off_t,
+                libc::off_t::from(offset),
             )
         };
         if ptr == libc::MAP_FAILED {
@@ -131,17 +131,24 @@ impl Mapping {
         Ok(Mapping { ptr, len })
     }
 
-    /// The first `used` bytes of the buffer. Only call while the buffer is
-    /// dequeued (owned by us rather than the driver).
+    /// Returns the first `used` bytes of the buffer, clamped to its length.
+    ///
+    /// Only call this while the buffer is dequeued. While it is queued the
+    /// driver may be writing to it.
     pub fn bytes(&self, used: usize) -> &[u8] {
-        // SAFETY: the mapping is `len` bytes long and lives as long as self.
-        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, used.min(self.len)) }
+        // SAFETY: the mapping is `len` bytes long and lives as long as `self`.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.ptr as *const u8,
+                used.min(self.len),
+            )
+        }
     }
 }
 
 impl Drop for Mapping {
     fn drop(&mut self) {
-        // SAFETY: unmapping exactly what `new` mapped.
+        // SAFETY: unmaps exactly the range `new` mapped.
         unsafe { libc::munmap(self.ptr, self.len) };
     }
 }
@@ -167,7 +174,10 @@ pub const CTRL_TYPE_MENU: u32 = 3;
 pub const CTRL_TYPE_BUTTON: u32 = 4;
 
 pub const fn fourcc(code: &[u8; 4]) -> u32 {
-    code[0] as u32 | (code[1] as u32) << 8 | (code[2] as u32) << 16 | (code[3] as u32) << 24
+    code[0] as u32
+        | (code[1] as u32) << 8
+        | (code[2] as u32) << 16
+        | (code[3] as u32) << 24
 }
 pub const PIX_FMT_NV12: u32 = fourcc(b"NV12");
 pub const PIX_FMT_YUYV: u32 = fourcc(b"YUYV");
@@ -217,7 +227,8 @@ pub struct PixFormat {
     pub xfer_func: u32,
 }
 
-/// `struct v4l2_format`, restricted to the single-plane capture member.
+/// `struct v4l2_format`, with only the single-plane capture member of its
+/// union.
 #[repr(C)]
 pub struct Format {
     pub type_: u32,
@@ -228,7 +239,7 @@ pub struct Format {
 union FormatUnion {
     pix: PixFormat,
     raw: [u8; 200],
-    // The kernel union holds pointers, which sets its alignment.
+    // The kernel's union contains pointers, which gives it pointer alignment.
     _align: usize,
 }
 
@@ -241,7 +252,7 @@ impl Format {
     }
 
     pub fn pix(&self) -> PixFormat {
-        // SAFETY: every bit pattern is a valid PixFormat.
+        // SAFETY: every bit pattern is a valid `PixFormat`.
         unsafe { self.fmt.pix }
     }
 }
@@ -301,7 +312,7 @@ impl Buffer {
     }
 
     pub fn offset(&self) -> u32 {
-        // SAFETY: every bit pattern is a valid u32.
+        // SAFETY: every bit pattern is a valid `u32`.
         unsafe { self.m.offset }
     }
 }
@@ -338,7 +349,7 @@ pub struct FrmSizeEnum {
     pub index: u32,
     pub pixel_format: u32,
     pub type_: u32,
-    /// Discrete sizes use `[width, height]`; stepwise sizes use all six.
+    /// For discrete sizes, `[width, height]`. Stepwise sizes use all six words.
     pub size: [u32; 6],
     pub reserved: [u32; 2],
 }
@@ -354,7 +365,7 @@ unsafe impl Pod for QueryCtrl {}
 unsafe impl Pod for QueryMenu {}
 unsafe impl Pod for FrmSizeEnum {}
 
-/// Kernel strings are NUL-terminated byte arrays.
+/// Converts a NUL-terminated byte array from the kernel to a string.
 pub fn text(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).trim().to_string()
@@ -364,7 +375,8 @@ pub fn text(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    /// Values printed by a C program built against <linux/videodev2.h>.
+    /// Expected values are from a C program built against
+    /// `<linux/videodev2.h>`.
     #[test]
     fn request_numbers_match_kernel_headers() {
         assert_eq!(QUERYCAP.0, 0x8068_5600);

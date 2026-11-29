@@ -1,7 +1,7 @@
 #!/bin/sh
-# Puts the DepthAI firmware the app loads into the Opal C1 where the app
-# looks for it. Downloads Luxonis's archive (8 MB) unless the file is already
-# there, and keeps the file only if it is exactly the build the app accepts.
+# Installs the DepthAI firmware for the Opal C1 where the application looks
+# for it. Downloads Luxonis's archive (8 MB) unless the file is already present
+# with the expected SHA-256, and keeps the download only if it matches.
 set -eu
 
 commit=26f3d76548489ac14bc1c8ea9ef5ffc842e8adf7

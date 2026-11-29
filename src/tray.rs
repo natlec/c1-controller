@@ -1,19 +1,18 @@
-//! An icon in the desktop's status area that shows and hides the window.
+//! A status-area icon that shows and hides the window.
 //!
-//! It speaks the StatusNotifierItem protocol, which KDE and most other
-//! desktops show natively. GNOME Shell does not: there the icon only
-//! appears if the user has an extension for it, such as "AppIndicator and
-//! KStatusNotifierItem Support". Everything the icon offers is also in the
-//! window's own menu, so nothing is lost without it.
+//! The icon uses the StatusNotifierItem protocol. KDE and most other desktops
+//! display it natively. GNOME Shell only displays it with an extension such as
+//! "AppIndicator and KStatusNotifierItem Support". Everything the icon offers
+//! is also in the window's menu.
 
 use std::path::Path;
 
 use futures_channel::mpsc::UnboundedSender;
 use ksni::blocking::TrayMethods;
 
-/// What the user asked for through the icon.
+/// An action requested through the icon.
 pub enum Event {
-    /// Show the window if it is hidden, hide it if it is showing.
+    /// Show the window if it is hidden, otherwise hide it.
     Toggle,
     Quit,
 }
@@ -24,7 +23,7 @@ struct Icon {
 
 impl Icon {
     fn send(&self, event: Event) {
-        // Nobody listening means the app is on its way out.
+        // The receiver is only dropped when the application is quitting.
         let _ = self.events.unbounded_send(event);
     }
 }
@@ -70,18 +69,22 @@ impl ksni::Tray for Icon {
     }
 }
 
-/// The icon, for as long as this is kept.
+/// A running status icon. Dropping it removes the icon.
 pub struct Tray(ksni::blocking::Handle<Icon>);
 
-/// Put the icon up, sending what the user does with it to `events`. `None`
-/// if there is no session bus to offer it on. With a bus but no desktop
-/// support the icon simply waits, and appears if support turns up.
+/// Registers the icon and sends the user's actions to `events`.
+///
+/// Returns `None` if there is no session bus. If there is a bus but no
+/// StatusNotifierItem host, the icon stays registered and appears when a host
+/// starts.
 pub fn start(events: UnboundedSender<Event>) -> Option<Tray> {
-    // The protocol has each icon own a bus name with its process number in
-    // it, which a sandbox does not allow.
+    // The protocol expects each item to own a well-known bus name containing
+    // its PID, which the Flatpak sandbox does not permit. Hosts also accept the
+    // connection's unique name.
     let sandboxed = Path::new("/.flatpak-info").exists();
     let icon = Icon { events };
-    let handle = icon.disable_dbus_name(sandboxed).assume_sni_available(true).spawn();
+    let handle =
+        icon.disable_dbus_name(sandboxed).assume_sni_available(true).spawn();
     handle.ok().map(Tray)
 }
 

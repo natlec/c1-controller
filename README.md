@@ -1,61 +1,82 @@
 # C1 Controller
 
-A small libadwaita control panel for the first-generation Opal C1 webcam on
-Linux. Written in Rust, packaged as a Flatpak.
+A GTK 4 / libadwaita control panel for the first-generation Opal C1 webcam on
+Linux, written in Rust and packaged as a Flatpak.
 
-It talks to the camera through the kernel's standard webcam interface (V4L2),
-and works with any other UVC webcam too. For focus and white balance, which
-the C1's factory firmware keeps locked, it can load the DepthAI firmware into
-the camera's memory, as Opal's own application did. Nothing is written to the
-camera's flash: switching the option off, closing the app or unplugging the
-camera brings the factory behaviour back.
+The C1's factory firmware is a UVC webcam with focus and white balance
+locked. C1 Controller loads Luxonis's DepthAI firmware into the camera's RAM,
+which is what Opal's own software did, and then exposes focus, white balance
+and output size. Nothing is written to the camera's flash. Locking the
+camera, quitting the application or power-cycling the camera returns it to
+factory behaviour.
 
-## Features
+Any other UVC webcam is supported through its standard V4L2 controls.
 
-The app shows the controls a camera reports and can actually change;
-read-only ones and ones the camera will not answer for are left out. For an
-Opal C1 it also unlocks focus and white balance as soon as it opens the
-camera. The **Unlock Focus and White Balance** switch turns that off and on.
+Not affiliated with Opal Camera or Luxonis.
 
-| Area | Factory mode | Unlocked |
+## Controls
+
+For an Opal C1 the application unlocks the camera as soon as it opens it.
+The **Unlock Focus and White Balance** switch locks and unlocks it.
+
+| | Factory mode | Unlocked |
 |---|---|---|
-| Brightness, contrast, saturation, hue, sharpness, anti-flicker, backlight compensation | Listed | Adjustable |
-| Exposure mode; exposure time and gain in manual mode | Not offered | Adjustable |
-| Autofocus on/off, manual focus | Not offered | Adjustable |
-| White balance, automatic or manual | Not offered | Adjustable |
-| Output size | Chosen by each app, 720p to 4K | One size for every app: 720p, 1080p (the default), 1440p or 4K, all at 30 fps |
-| Preview | Frames above 1080p are shown at half size | The same |
+| Brightness, contrast, saturation, hue, sharpness, anti-flicker, backlight compensation | Listed | Yes |
+| Exposure mode; exposure time and gain in manual mode | No | Yes |
+| Autofocus, manual focus | No | Yes |
+| White balance, automatic or manual | No | Yes |
+| Output size | Chosen by each application, 720p to 4K | One size for all applications: 720p, 1080p (default), 1440p or 4K |
 
-Unlocking takes about three seconds, during which the camera restarts and
-other apps lose its picture. Locking again takes about seventeen.
+Read-only controls, and controls the camera fails to read, are not listed.
+In factory mode the camera reports 0 for every control, so those controls
+may not work there. Hue, saturation, anti-flicker and backlight compensation
+are accepted while unlocked but their effect has not been measured.
 
-Closing the window keeps the app running in the background, with the camera
-as you set it. Opening the app again brings the window back. **Quit** in the
-menu (Ctrl+Q), or stopping it with Ctrl+C, hands the camera back to its
-factory mode. If the app is killed instead, the camera is left running the
-unlocked firmware; the next start takes it over and puts things right.
+Timings and limits:
 
-On desktops with a status area the app also shows an icon there, which
-shows and hides the window and offers Quit. GNOME Shell has no status area
-of its own: the icon appears only with an extension such as
+- Unlocking takes about 3 seconds. The camera re-enumerates on USB, so other
+  applications lose its video during that time.
+- Locking takes about 17 seconds, most of which is the camera's bootloader
+  waiting before it starts the factory firmware.
+- Changing **Output Resolution** reloads the firmware, which takes about 4
+  seconds.
+- Output is 30 fps at every size. The only sensor mode that could go faster
+  crashes this firmware on the IMX582 revision of the camera.
+- Focus, white balance and output size are saved in
+  `~/.config/c1-controller/settings`.
+
+## Running in the background
+
+Closing the window hides it and leaves the application running, with the
+camera unlocked. Launching the application again shows the window. **Quit**
+(Ctrl+Q) in the menu hands the camera back to its factory firmware and exits.
+SIGINT and SIGTERM do the same.
+
+On desktops with a StatusNotifierItem host the application shows a status
+icon that toggles the window and offers Quit. GNOME Shell needs an extension
+for this, such as
 [AppIndicator and KStatusNotifierItem Support](https://extensions.gnome.org/extension/615/appindicator-support/).
-On GNOME the Flatpak is also listed under Background Apps in Quick Settings
-while its window is closed. The close button there kills the app without
-warning, so prefer Quit.
-Changing **Output Resolution** restarts the firmware, which takes about
-four seconds. Focus, white balance and output size choices are saved in
-`~/.config/c1-controller/settings`.
 
-The first time it is unlocked, the app asks before downloading the firmware
-from Luxonis, its maker (8 MB from `artifacts.luxonis.com`). The archive and
-the firmware inside it are each checked against a SHA-256 fixed in the app,
-and nothing is kept unless both match. The firmware is then saved in
-`~/.local/share/c1-controller/` (inside `~/.var/app/io.github.natlec.c1-controller/data/`
-for the Flatpak), and later unlocks need no network.
+On GNOME the Flatpak is listed under Background Apps in Quick Settings while
+its window is hidden. The close button there sends SIGKILL, so the camera is
+not handed back. Use Quit instead. If the application is killed, the next
+start takes over the running firmware.
 
-## Build & Install Flatpak
+## Firmware
 
-On the Fedora host:
+The application uses one specific DepthAI build, identified by SHA-256. The
+first time the camera is unlocked it asks before downloading the firmware
+archive from Luxonis (8 MB, from `artifacts.luxonis.com`). The archive and
+the firmware inside it are both checked against hashes compiled into the
+application, and nothing is saved unless both match.
+
+The firmware is stored in `~/.local/share/c1-controller/`, or
+`~/.var/app/io.github.natlec.c1-controller/data/c1-controller/` for the
+Flatpak. Later unlocks do not use the network.
+
+## Install
+
+Build and install the Flatpak on the host:
 
 ```sh
 sudo dnf install flatpak-builder
@@ -65,101 +86,114 @@ flatpak-builder --user --install --force-clean --install-deps-from=flathub \
 flatpak run io.github.natlec.c1-controller
 ```
 
-The first build downloads the GNOME 51 SDK and the Rust extension. Cargo then
-fetches the crates pinned in `Cargo.lock`, which is why the manifest allows
-network access during the build.
+The first build downloads the GNOME 51 SDK and the Rust SDK extension. Cargo
+then fetches the crates pinned in `Cargo.lock`, which is why the manifest
+gives the build network access.
+
+Unlocking needs write access to the camera's USB device node. Install this
+udev rule on the host, then replug the camera:
+
+```sh
+sudo tee /etc/udev/rules.d/70-opal-c1.rules <<'EOF'
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="03e7", ATTR{idProduct}=="f63b|f63c|f63d|2485", TAG+="uaccess"
+EOF
+sudo udevadm control --reload
+```
+
+### Flatpak permissions
+
+| Permission | Used for |
+|---|---|
+| `--device=all` | `/dev/video*`, and the camera's node under `/dev/bus/usb` |
+| `--share=network` | The firmware download, after the user accepts the prompt |
+| `--talk-name=org.kde.StatusNotifierWatcher` | The status icon |
+| Wayland, fallback X11, IPC | The window |
+
+The application has no access to the home directory.
+
+## Troubleshooting
+
+Run with `C1_CONTROLLER_TRACE=1` to print each step of firmware loading with
+timings. Errors are printed to stderr as well as shown in the window.
+
+If the camera's factory firmware keeps restarting (the camera appears and
+disappears every few seconds), unlock and lock it once in the application.
+From the development container, `cargo test -- --ignored mend_the_camera`
+does the same. Power-cycling the camera also clears it. This state is caused
+by rebooting the DepthAI firmware at a bad moment; see `hand_back` in
+`src/camera/opal.rs`.
+
+"No permission to use its USB channel" means the udev rule above is missing
+or the camera was not replugged after installing it.
 
 ## Development
 
-Open the folder in any devcontainer-aware tool. The container is Fedora 45 with Rust, GTK 4 and libadwaita
-headers.
+The repository includes a devcontainer (Fedora 45 with Rust, GTK 4,
+libadwaita and libsoup headers). It mounts the host's Wayland socket, the
+camera's video devices and `/dev/bus/usb`, so `cargo run` opens the window
+on the host's desktop. The camera has to be plugged in when the container
+starts. The firmware file and saved settings are kept in volumes;
+`.devcontainer/fetch-firmware.sh` downloads the firmware when the container
+is created.
+
+`flatpak-builder` does not work inside the container, which cannot create
+the sandbox it needs. Build the Flatpak on the host.
 
 ```sh
-# Compile
 cargo build
-
-# Tests
 cargo test
-
-# Linting
-cargo clippy
+cargo clippy --all-targets
 ```
 
-The container is given the host's Wayland socket, the camera's video nodes
-and raw USB access, so `cargo run` opens the app on the desktop. The camera
-must be plugged in when the container starts. The firmware file is fetched
-into a volume when the container is created
-(`.devcontainer/fetch-firmware.sh`), so the tests never wait for the
-download prompt. Saved settings are kept in a volume too.
+Set `C1_CONTROL_DEMO=1` to run the UI against a fake camera.
 
-Tests that need a camera are marked `#[ignore]`. They restart the camera and
-leave it in its factory mode. Run them one at a time, by name: they share
-the one camera.
+### Hardware tests
+
+Tests that need a camera are marked `#[ignore]`. They load firmware into the
+camera and leave it running its factory firmware. They share the one camera,
+so run them one at a time by name:
 
 ```sh
 cargo test -- --ignored --nocapture through_the_window
 ```
 
-Two of them are tools as much as tests:
+`src/camera/opal/tests.rs` and `src/camera/c1/tests.rs` list them. Two are
+useful as tools:
 
-- `soak` loads the firmware and streams video over and over (set
-  `C1_SOAK_ROUNDS`), to catch failures that only happen once in many runs.
-- `mend_the_camera` repairs a camera whose factory mode keeps restarting,
-  which a firmware restart at the wrong moment can cause.
+- `soak` loads the firmware and streams video repeatedly (`C1_SOAK_ROUNDS`
+  sets the count), to catch failures that occur once in many runs.
+- `mend_the_camera` recovers a camera whose factory firmware keeps
+  restarting.
 
-To see what the app is doing to the camera step by step, run it with
-`C1_CONTROLLER_TRACE=1`. Failures are also printed to the terminal, or the
-journal for the Flatpak.
+`C1_FIRMWARE_LOG=1` prints the firmware's log during a test.
 
-To look at the UI without a camera, start it with `C1_CONTROL_DEMO=1`. The
-demo camera mimics a stock Opal C1.
+## Source layout
 
-## Permissions
-
-The Flatpak has display access and `--device=all`, which it needs to open
-`/dev/video*` and, for unlocking, the camera's node under `/dev/bus/usb`. It
-has network access, which it uses only for the firmware download described
-above, and no home directory access. On the session bus it may talk to
-`org.kde.StatusNotifierWatcher`, to offer its status icon, and nothing else
-beyond what every Flatpak gets.
-
-Outside the devcontainer, unlocking also needs permission to open the
-camera's USB node, which a udev rule on the host grants:
-
-```
-SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="03e7", ATTR{idProduct}=="f63b|f63c|f63d|2485", TAG+="uaccess"
-```
-
-## Source Layout
-
-| File | Purpose |
+| Path | Contents |
 |---|---|
-| `src/v4l2.rs` | Kernel webcam interface. Its `unsafe` code is all here; each ioctl is tied to its struct type, and tests check the layouts against the kernel headers. |
-| `src/camera.rs` | The `Camera` trait and the `Control` type the UI is built from. |
-| `src/camera/uvc.rs` | Standard webcam controls. |
-| `src/camera/c1.rs` | The Opal C1: webcam controls plus the unlock switch, with a worker thread for the camera's private USB channel. |
-| `src/camera/opal.rs` | The C1's boot stages, firmware loading and the running session. |
-| `src/camera/xlink.rs` | XLink, the link protocol the firmware and bootloader speak. |
-| `src/camera/depthai.rs`, `pipeline.rs`, `rpc.rs`, `nop.rs`, `control.rs` | What is sent over the link: boot image, pipeline, calls and control messages, each checked against reference bytes. |
-| `src/usbfs.rs` | Raw USB through the kernel's usbfs, with the rest of the `unsafe` code. |
-| `src/firmware.rs`, `src/settings.rs` | Downloading and checking the pinned firmware; saved focus and white balance. |
-| `src/camera/demo.rs` | Pretend camera for UI work. |
-| `src/preview.rs`, `src/convert.rs` | Capture thread and NV12/YUYV to RGB conversion. |
-| `src/window.rs` | The window. It knows only the `Camera` trait. |
+| `src/window.rs` | The window. Built from the `Camera` trait and nothing else. |
 | `src/tray.rs` | The status icon. |
+| `src/preview.rs`, `src/convert.rs` | Capture thread; NV12 and YUYV to RGB conversion. |
+| `src/camera.rs` | The `Camera` trait and `Control` type. |
+| `src/camera/uvc.rs` | Backend for UVC webcams, over V4L2 controls. |
+| `src/camera/c1.rs` | Backend for the Opal C1: UVC controls plus unlocking, with a worker thread for the vendor USB interface. |
+| `src/camera/opal.rs` | The C1's boot stages, firmware loading, and the session with running firmware. |
+| `src/camera/xlink.rs` | XLink, the protocol the bootloader and firmware speak over USB. |
+| `src/camera/depthai.rs`, `pipeline.rs`, `rpc.rs`, `nop.rs`, `control.rs` | Encoders for the boot image, pipeline schema, RPC requests and control messages. Each is tested against reference bytes. |
+| `src/camera/demo.rs` | Fake camera for UI work. |
+| `src/firmware.rs` | Firmware download and verification. |
+| `src/settings.rs` | Saved settings. |
+| `src/v4l2.rs`, `src/usbfs.rs` | Kernel interfaces. All `unsafe` code is in these two files. |
 
-## Backend
+To add a backend, implement `Camera` in a new module under `src/camera/` and
+add a `Source` variant in `src/camera.rs` for `discover()` and `open()`.
+Work that takes longer than a few milliseconds belongs on the backend's own
+thread, with `Camera::poll` reporting state changes; `src/camera/c1.rs` does
+this.
 
-The window builds one row per `Control` returned by a `Camera` and calls
-`Camera::set` when a row changes. Another way of talking to a camera fits in
-as:
+## Credits
 
-1. a new module under `src/camera/` implementing `Camera`;
-2. a new `Source` variant in `src/camera.rs`, listed by `discover()` and
-   created by `open()`.
-
-Slow work belongs on the backend's own thread, with `Camera::poll` telling
-the window when to look again; `src/camera/c1.rs` is the example.
-
-The C1's protocol follows [c1-tune](https://github.com/ryankirkman/c1-tune-omarchy)
-by Ryan Kirkman (MIT licence), whose reference bytes the tests use.
+The C1's USB protocol was worked out by Ryan Kirkman in
+[c1-tune](https://github.com/ryankirkman/c1-tune-omarchy) (MIT licence).
+The encoders here follow that implementation and are tested against its
+reference bytes.

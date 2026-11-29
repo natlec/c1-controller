@@ -1,9 +1,9 @@
-//! What the UI knows about a camera.
+//! The interface between the UI and a camera.
 //!
-//! The window is built entirely from the [`Control`] list a [`Camera`]
-//! returns, so adding another way of talking to the hardware means adding a
-//! module here that implements [`Camera`] and listing it in [`discover`] and
-//! [`open`]. Nothing in the UI needs to change.
+//! The window is built from the [`Control`] list a [`Camera`] returns and knows
+//! nothing else about the hardware. A new backend is a module here that
+//! implements [`Camera`], plus a [`Source`] variant handled by [`discover`] and
+//! [`open`].
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,7 +19,8 @@ mod rpc;
 mod uvc;
 mod xlink;
 
-/// Section a control is shown under.
+/// The section of the window a control is shown in. Sections appear in
+/// declaration order.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Group {
     Firmware,
@@ -45,77 +46,144 @@ impl Group {
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Kind {
-    /// On/off; the value is 0 or 1.
+    /// A switch. The value is 0 or 1.
     Toggle,
     /// A slider.
     Range { min: i64, max: i64, step: i64 },
-    /// One of a fixed list of `(value, label)` pairs.
+    /// A drop-down of `(value, label)` pairs.
     Choice(Vec<(i64, String)>),
-    /// A button; setting any value triggers it.
+    /// A button. Setting any value triggers it.
     Action,
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Control {
-    /// Stable identifier, private to the backend.
+    /// Identifies the control to its backend. Unique within one camera.
     pub id: u32,
     pub name: String,
     pub group: Group,
     pub kind: Kind,
     pub value: i64,
     pub default: i64,
-    /// False while the camera will not accept changes, for example manual
-    /// focus while autofocus is on, or a control the firmware has locked.
+    /// False while the camera rejects changes to this control, for example
+    /// manual focus while autofocus is on.
     pub enabled: bool,
 }
 
-/// One connected camera.
+impl Control {
+    /// A switch. `default` starts equal to `on`.
+    pub fn toggle(id: u32, name: &str, group: Group, on: bool) -> Self {
+        let value = i64::from(on);
+        Self {
+            id,
+            name: name.into(),
+            group,
+            kind: Kind::Toggle,
+            value,
+            default: value,
+            enabled: true,
+        }
+    }
+
+    /// A slider over `min..=max`. `default` starts equal to `value`.
+    pub fn range(
+        id: u32,
+        name: &str,
+        group: Group,
+        (min, max, step): (i64, i64, i64),
+        value: i64,
+    ) -> Self {
+        let kind = Kind::Range { min, max, step };
+        Self {
+            id,
+            name: name.into(),
+            group,
+            kind,
+            value,
+            default: value,
+            enabled: true,
+        }
+    }
+
+    /// A drop-down. `default` starts equal to `value`.
+    pub fn choice(
+        id: u32,
+        name: &str,
+        group: Group,
+        choices: Vec<(i64, String)>,
+        value: i64,
+    ) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            group,
+            kind: Kind::Choice(choices),
+            value,
+            default: value,
+            enabled: true,
+        }
+    }
+
+    pub fn with_default(mut self, default: impl Into<i64>) -> Self {
+        self.default = default.into();
+        self
+    }
+
+    pub fn enabled_if(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+}
+
+/// A connected camera.
 ///
-/// Calls are made from the UI thread and should return within a few
-/// milliseconds. A backend that needs longer (firmware upload, say) should
-/// do that work on its own thread and report `enabled: false` meanwhile.
+/// Methods are called on the UI thread and must return within a few
+/// milliseconds. A backend with slower work to do, such as loading firmware,
+/// does it on its own thread and reports progress through [`Camera::poll`] and
+/// [`Camera::status`].
 pub trait Camera {
-    /// Every control with its current value and state. Called again after
-    /// each change, because one control can lock or unlock another.
+    /// Returns every control with its current value. Called again after each
+    /// change, because changing one control can enable or disable another.
     fn controls(&mut self) -> io::Result<Vec<Control>>;
 
     fn set(&mut self, id: u32, value: i64) -> io::Result<()>;
 
-    /// The V4L2 node the picture can be read from, if there is one.
+    /// Returns the V4L2 device to capture video from, if there is one.
     fn video_device(&self) -> Option<&Path>;
 
-    /// Called a few times a second. True when the camera has changed on its
-    /// own (finished starting, say) and its controls and video device should
-    /// be read again.
+    /// Called a few times a second. Returns true if the camera's state has
+    /// changed since the last call without a call to [`Camera::set`], in which
+    /// case the caller re-reads the controls and video device.
     fn poll(&mut self) -> bool {
         false
     }
 
-    /// A line for the user while the camera is busy and cannot be used.
+    /// Returns a line of text to show while the camera is busy and has no
+    /// video.
     fn status(&self) -> Option<String> {
         None
     }
 
-    /// Something that went wrong in the background, reported once.
+    /// Returns and clears an error from background work.
     fn take_error(&mut self) -> Option<String> {
         None
     }
 
-    /// Something the camera needs the user's agreement for before it goes
-    /// ahead, handed over once.
+    /// Returns and clears a pending request for the user's consent.
     fn take_prompt(&mut self) -> Option<Prompt> {
         None
     }
 }
 
-/// A question for the user, answered by agreeing or cancelling.
+/// A request for the user's consent, shown as a dialog with Cancel and one
+/// accepting button.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Prompt {
     pub heading: String,
     pub body: String,
-    /// Label of the button that agrees.
+    /// Label of the accepting button.
     pub accept: String,
-    /// What to pass to [`Camera::set`] if the user agrees.
+    /// The control to set, and the value to set it to, if the user accepts.
     pub id: u32,
     pub value: i64,
 }
@@ -134,15 +202,16 @@ enum Source {
 }
 
 impl CameraInfo {
-    /// Whether the camera should stay open when the list of cameras is
-    /// read again. The C1's video node comes and goes as it changes boot
-    /// stage, and reopening it would interrupt that.
+    /// Returns whether the camera stays open across a rescan.
+    ///
+    /// The C1's video device disappears and reappears as it changes boot stage.
+    /// Reopening the backend on each rescan would interrupt that.
     pub fn stays_open(&self) -> bool {
         self.source == Source::Opal
     }
 }
 
-/// Connected cameras, the Opal C1 first.
+/// Lists connected cameras, with the Opal C1 first.
 pub fn discover() -> Vec<CameraInfo> {
     if std::env::var_os("C1_CONTROL_DEMO").is_some() {
         return vec![CameraInfo {
@@ -150,23 +219,21 @@ pub fn discover() -> Vec<CameraInfo> {
             source: Source::Demo,
         }];
     }
-    // The C1 is found on USB, where it stays visible while it has no video
-    // node. Its own entry replaces the plain webcam one.
+    // The C1 is detected by its USB IDs, so it is listed even in boot stages
+    // that have no video device. Its entry replaces the generic UVC entry for
+    // the same camera.
     let opal = c1::present();
     let mut found = Vec::new();
     if opal {
-        found.push(CameraInfo {
-            name: c1::NAME.into(),
-            source: Source::Opal,
-        });
+        found.push(CameraInfo { name: c1::NAME.into(), source: Source::Opal });
     }
     let webcams = uvc::discover()
         .into_iter()
         .filter(|(name, _)| !(opal && name.contains(c1::NAME)));
-    found.extend(webcams.map(|(name, path)| CameraInfo {
-        name,
-        source: Source::Uvc(path),
-    }));
+    found.extend(
+        webcams
+            .map(|(name, path)| CameraInfo { name, source: Source::Uvc(path) }),
+    );
     found
 }
 

@@ -1,35 +1,37 @@
-//! The pipeline the firmware is asked to run: a `control` input feeding the
-//! colour camera, whose video goes to the UVC webcam output.
+//! The DepthAI pipeline the firmware is asked to run: an XLink input named
+//! `control`, feeding the colour camera, whose video output feeds the UVC
+//! webcam node.
 //!
-//! Follows c1-tune by Ryan Kirkman (MIT licence). The test compares the
-//! request with a fixture produced from DepthAI's own headers; the firmware
-//! rejects or silently misreads anything else.
+//! The schema follows c1-tune by Ryan Kirkman (MIT licence). The test compares
+//! the encoded request with a fixture generated from DepthAI's own headers. The
+//! firmware rejects or silently misinterprets anything else.
 
 use super::nop;
 use super::rpc::{self, Value};
 
-/// Settings of the colour camera node.
+/// Properties of the `ColorCamera` node.
 pub struct Camera {
-    /// The camera's starting state: a `RawCameraControl` structure.
+    /// The camera's initial state, as an encoded `RawCameraControl`.
     pub initial_control: Vec<u8>,
     pub resolution: i32,
     pub video_size: (i32, i32),
-    /// Horizontal then vertical scale, each as numerator and denominator.
-    /// Zeros leave the sensor's picture unscaled.
+    /// ISP scaling as `[h_num, h_den, v_num, v_den]`. All zeros disables
+    /// scaling.
     pub isp_scale: [i32; 4],
     pub board_socket: i32,
     pub interleaved: bool,
     pub orientation: i32,
-    /// Drive the status light from the webcam output.
+    /// Whether the UVC node drives the camera's status LED.
     pub status_light: bool,
     pub control_max_size: u32,
     pub xlink_chunk_size: i64,
 }
 
 impl Camera {
-    /// The Opal C1 as Opal's own application sets it up, at one of the
-    /// output sizes the firmware knows: the sensor's 4K picture as it is, or
-    /// scaled down to 1440p, 1080p or 720p.
+    /// The configuration Opal's own software uses, with output size `size`.
+    ///
+    /// The sensor always runs in its 4K mode. For smaller sizes the ISP scales
+    /// the picture down.
     pub fn opal(initial_control: Vec<u8>, size: (u16, u16)) -> Self {
         let isp_scale = match size.1 {
             2160 => [0; 4],
@@ -44,8 +46,9 @@ impl Camera {
     }
 
     fn opal_1080p(initial_control: Vec<u8>) -> Self {
-        // The sensor's 1080p mode, the only faster one, stops the firmware
-        // with a fatal error on the IMX582 revision of the camera.
+        // The sensor's 1080p mode is the only one that could exceed 30 fps, but
+        // on the IMX582 revision of the camera selecting it crashes the
+        // firmware.
         const RESOLUTION_4K: i32 = 2;
         const ROTATE_180: i32 = 3; // the sensor is mounted upside down
         Self {
@@ -63,7 +66,7 @@ impl Camera {
     }
 }
 
-/// The `setPipelineSchema` call for this camera.
+/// Encodes the `setPipelineSchema` RPC request for `camera`.
 pub fn schema_request(camera: &Camera) -> Vec<u8> {
     rpc::request("setPipelineSchema", vec![schema(camera)])
 }
@@ -72,8 +75,8 @@ fn schema(camera: &Camera) -> Value {
     const SENDER: i64 = 0;
     const RECEIVER: i64 = 3;
     let output = |name| io(name, SENDER, false, false);
-    // Nodes and their connectors are in the order DepthAI's host library
-    // writes them.
+    // Nodes and their inputs and outputs are listed in the order DepthAI's host
+    // library emits them.
     let nodes = vec![
         node(
             2,
@@ -128,8 +131,14 @@ fn schema(camera: &Camera) -> Value {
     ])
 }
 
-fn node(id: i64, name: &str, properties: Vec<u8>, connectors: Vec<Value>) -> Value {
-    let properties = properties.into_iter().map(|byte| Value::Int(byte.into())).collect();
+fn node(
+    id: i64,
+    name: &str,
+    properties: Vec<u8>,
+    connectors: Vec<Value>,
+) -> Value {
+    let properties =
+        properties.into_iter().map(|byte| Value::Int(byte.into())).collect();
     Value::Array(vec![
         Value::Int(id),
         Value::map([
@@ -141,7 +150,7 @@ fn node(id: i64, name: &str, properties: Vec<u8>, connectors: Vec<Value>) -> Val
     ])
 }
 
-/// One input or output of a node.
+/// Describes one input or output of a node.
 fn io(name: &str, kind: i64, blocking: bool, wait_for_message: bool) -> Value {
     Value::Array(vec![
         Value::Array(vec![Value::str(""), Value::str(name)]),
@@ -176,7 +185,8 @@ fn input_properties(stream: &str, max_size: u32) -> Vec<u8> {
     out
 }
 
-/// GPIO levels when the node starts, when video starts and when it stops.
+/// Encodes the UVC node's properties: GPIO levels to set at start-up, when a
+/// stream starts, and when it stops.
 fn uvc_properties(status_light: bool) -> Vec<u8> {
     const PINS: [i64; 3] = [58, 37, 34];
     let mut out = Vec::new();
@@ -204,7 +214,8 @@ fn camera_properties(camera: &Camera) -> Vec<u8> {
     nop::sint(&mut out, -1); // still width
     nop::sint(&mut out, -1); // still height
     nop::sint(&mut out, camera.resolution.into());
-    nop::float(&mut out, 30.0); // frames per second, the most this sensor mode gives
+    // Frames per second. 30 is the maximum for the 4K sensor mode.
+    nop::float(&mut out, 30.0);
     nop::float(&mut out, -1.0); // sensor crop x: centred
     nop::float(&mut out, -1.0); // sensor crop y: centred
     nop::boolean(&mut out, true); // preview keeps aspect ratio
@@ -248,15 +259,24 @@ mod tests {
 
     #[test]
     fn opal_settings_change_only_what_they_should() {
-        let opal = camera_properties(&Camera::opal(control::untouched(), (1920, 1080)));
+        let opal = camera_properties(&Camera::opal(
+            control::untouched(),
+            (1920, 1080),
+        ));
         assert_eq!(opal[..2], [0xb9, 24]);
         // 1/2 scale in both directions ends the structure.
         assert_eq!(opal[opal.len() - 6..], [0xb9, 4, 1, 2, 1, 2]);
         // 4K is the sensor's own size, with no scaling.
         let full = Camera::opal(control::untouched(), (3840, 2160));
         assert_eq!((full.video_size, full.isp_scale), ((3840, 2160), [0; 4]));
-        assert_eq!(Camera::opal(control::untouched(), (2560, 1440)).isp_scale, [2, 3, 2, 3]);
-        assert_eq!(Camera::opal(control::untouched(), (1280, 720)).isp_scale, [1, 3, 1, 3]);
+        assert_eq!(
+            Camera::opal(control::untouched(), (2560, 1440)).isp_scale,
+            [2, 3, 2, 3]
+        );
+        assert_eq!(
+            Camera::opal(control::untouched(), (1280, 720)).isp_scale,
+            [1, 3, 1, 3]
+        );
         let lit = uvc_properties(true);
         assert_eq!(lit[..9], [0xb9, 3, 0xbb, 3, 58, 0, 37, 0, 34]);
     }

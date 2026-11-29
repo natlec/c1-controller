@@ -1,4 +1,5 @@
-//! Live picture from a V4L2 node, captured and converted off the UI thread.
+//! The live preview: frames are captured from a V4L2 device and converted to
+//! RGB on a separate thread, then handed to the UI thread as textures.
 
 use std::io;
 use std::os::fd::AsRawFd;
@@ -15,7 +16,7 @@ use gtk::{gdk, glib};
 use crate::convert;
 use crate::v4l2::{self, Pod};
 
-/// Frames wider than this are previewed at half size.
+/// Frames wider than this are converted at half size.
 const FULL_SIZE_LIMIT: u32 = 1920;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,7 +36,7 @@ impl Mode {
     }
 }
 
-/// Resolutions the preview can show, largest first.
+/// Lists the modes of `path` that the preview can display, largest first.
 pub fn modes(path: &Path) -> Vec<Mode> {
     let Ok(file) = v4l2::open(path) else { return Vec::new() };
     let fd = file.as_raw_fd();
@@ -47,7 +48,8 @@ pub fn modes(path: &Path) -> Vec<Mode> {
         if v4l2::ioctl(fd, &v4l2::ENUM_FMT, &mut desc).is_err() {
             break;
         }
-        let supported = [v4l2::PIX_FMT_NV12, v4l2::PIX_FMT_YUYV, v4l2::PIX_FMT_MJPEG];
+        let supported =
+            [v4l2::PIX_FMT_NV12, v4l2::PIX_FMT_YUYV, v4l2::PIX_FMT_MJPEG];
         if !supported.contains(&desc.pixelformat) {
             continue;
         }
@@ -55,7 +57,8 @@ pub fn modes(path: &Path) -> Vec<Mode> {
             let mut size = v4l2::FrmSizeEnum::zeroed();
             size.index = size_index;
             size.pixel_format = desc.pixelformat;
-            if v4l2::ioctl(fd, &v4l2::ENUM_FRAMESIZES, &mut size).is_err() || size.type_ != v4l2::FRMSIZE_TYPE_DISCRETE
+            if v4l2::ioctl(fd, &v4l2::ENUM_FRAMESIZES, &mut size).is_err()
+                || size.type_ != v4l2::FRMSIZE_TYPE_DISCRETE
             {
                 break;
             }
@@ -66,8 +69,11 @@ pub fn modes(path: &Path) -> Vec<Mode> {
             });
         }
     }
-    // Uncompressed formats first: no decoding, and it is what the C1 offers.
-    out.sort_by_key(|m| (m.fourcc == v4l2::PIX_FMT_MJPEG, std::cmp::Reverse(m.width * m.height)));
+    // Prefer uncompressed formats, which need no decoding and are what the C1
+    // offers.
+    out.sort_by_key(|m| {
+        (m.fourcc == v4l2::PIX_FMT_MJPEG, std::cmp::Reverse(m.width * m.height))
+    });
     out.dedup();
     out
 }
@@ -77,8 +83,8 @@ pub enum Event {
     Stopped(String),
 }
 
-/// A running preview. Dropping it stops the camera and waits for the
-/// capture thread, so the device is free again once `drop` returns.
+/// A running preview. Dropping it stops the stream and joins the capture
+/// thread, so the device is closed by the time `drop` returns.
 pub struct Preview {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -86,15 +92,20 @@ pub struct Preview {
 }
 
 impl Preview {
-    pub fn start(path: &Path, mode: Mode, mut on_event: impl FnMut(Event) + 'static) -> Self {
+    pub fn start(
+        path: &Path,
+        mode: Mode,
+        mut on_event: impl FnMut(Event) + 'static,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        // True while the UI still holds a frame it has not shown yet; the
-        // capture thread skips frames instead of queueing them.
+        // True while the UI thread has a frame it has not displayed yet. The
+        // capture thread drops frames in the meantime instead of queueing them.
         let pending = Arc::new(AtomicBool::new(false));
         let (tx, mut rx) = mpsc::unbounded();
 
         let thread = {
-            let (path, stop, pending) = (path.to_path_buf(), stop.clone(), pending.clone());
+            let (path, stop, pending) =
+                (path.to_path_buf(), stop.clone(), pending.clone());
             std::thread::spawn(move || {
                 if let Err(err) = capture(&path, mode, &stop, &pending, &tx) {
                     let _ = tx.unbounded_send(Event::Stopped(explain(&err)));
@@ -109,11 +120,7 @@ impl Preview {
             }
         });
 
-        Self {
-            stop,
-            thread: Some(thread),
-            events: Some(events),
-        }
+        Self { stop, thread: Some(thread), events: Some(events) }
     }
 }
 
@@ -131,7 +138,9 @@ impl Drop for Preview {
 
 fn explain(err: &io::Error) -> String {
     match err.raw_os_error() {
-        Some(libc::EBUSY) => "The camera is in use by another app.\nControls still work.".into(),
+        Some(libc::EBUSY) => {
+            "The camera is in use by another app.\nControls still work.".into()
+        }
         Some(libc::ENODEV) => "The camera was disconnected.".into(),
         Some(libc::EACCES) => "No permission to open the camera.".into(),
         _ => format!("Preview unavailable: {err}"),
@@ -169,7 +178,11 @@ fn capture(
     for index in 0..request.count {
         let mut buffer = v4l2::Buffer::mmap_capture(index);
         v4l2::ioctl(fd, &v4l2::QUERYBUF, &mut buffer)?;
-        buffers.push(v4l2::Mapping::new(&file, buffer.offset(), buffer.length as usize)?);
+        buffers.push(v4l2::Mapping::new(
+            &file,
+            buffer.offset(),
+            buffer.length as usize,
+        )?);
         v4l2::ioctl(fd, &v4l2::QBUF, &mut buffer)?;
     }
 
@@ -178,7 +191,8 @@ fn capture(
 
     let matrix = convert::Matrix::for_format(&pix);
     let step = if pix.width > FULL_SIZE_LIMIT { 2 } else { 1 };
-    let (width, height, stride) = (pix.width as usize, pix.height as usize, pix.bytesperline as usize);
+    let (width, height, stride) =
+        (pix.width as usize, pix.height as usize, pix.bytesperline as usize);
 
     while !stop.load(Ordering::Acquire) {
         if !v4l2::wait_readable(fd, 100)? {
@@ -191,12 +205,21 @@ fn capture(
             Err(e) => return Err(e),
         }
 
-        let usable = buffer.flags & v4l2::BUF_FLAG_ERROR == 0 && !pending.load(Ordering::Acquire);
-        if let (true, Some(mapping)) = (usable, buffers.get(buffer.index as usize)) {
+        let usable = buffer.flags & v4l2::BUF_FLAG_ERROR == 0
+            && !pending.load(Ordering::Acquire);
+        if let (true, Some(mapping)) =
+            (usable, buffers.get(buffer.index as usize))
+        {
             let data = mapping.bytes(buffer.bytesused as usize);
             let texture = match pix.pixelformat {
-                v4l2::PIX_FMT_NV12 => convert::nv12(data, width, height, stride, step, &matrix).map(texture),
-                v4l2::PIX_FMT_YUYV => convert::yuyv(data, width, height, stride, step, &matrix).map(texture),
+                v4l2::PIX_FMT_NV12 => {
+                    convert::nv12(data, width, height, stride, step, &matrix)
+                        .map(texture)
+                }
+                v4l2::PIX_FMT_YUYV => {
+                    convert::yuyv(data, width, height, stride, step, &matrix)
+                        .map(texture)
+                }
                 _ => gdk::Texture::from_bytes(&glib::Bytes::from(data)).ok(),
             };
             if let Some(texture) = texture {

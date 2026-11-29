@@ -1,15 +1,15 @@
-//! Focus and white balance commands in the form the camera's DepthAI
-//! firmware reads: a `RawCameraControl` in libnop encoding, followed by the
-//! message type and the encoded length.
+//! Camera control messages for focus and white balance.
 //!
-//! The layout follows c1-tune by Ryan Kirkman (MIT licence), and the tests
-//! use its reference bytes. The camera ignores a message with one wrong
-//! byte, so change nothing here without a reference to check against.
+//! A message is a DepthAI `RawCameraControl` in libnop encoding, followed by
+//! the message type and the encoded length. The layout follows c1-tune by Ryan
+//! Kirkman (MIT licence) and is tested against its reference bytes. The
+//! firmware silently ignores a malformed message, so do not change the encoding
+//! without a reference to test against.
 
 use super::nop::{structure, uint};
 use crate::settings::{Settings, WHITE_BALANCE_MAX, WHITE_BALANCE_MIN};
 
-// Bit positions in the command mask.
+// Bit positions in `RawCameraControl::cmdMask`.
 const MOVE_LENS: u32 = 4;
 const AWB_MODE: u32 = 8;
 const AF_MODE: u32 = 26;
@@ -21,27 +21,28 @@ const AWB_AUTO: u8 = 1;
 
 const MESSAGE_TYPE_CAMERA_CONTROL: u32 = 5;
 
-/// Autofocus on, or autofocus off with the lens at the saved position.
+/// Encodes a message that sets the focus mode and, in manual mode, the lens
+/// position.
 pub fn focus(settings: &Settings) -> Vec<u8> {
     let mut message = Message::default();
     message.set_focus(settings);
     message.encode()
 }
 
-/// Automatic white balance, or the saved manual value.
+/// Encodes a message that sets automatic white balance or a manual value.
 pub fn white_balance(settings: &Settings) -> Vec<u8> {
     let mut message = Message::default();
     message.set_white_balance(settings);
     message.encode()
 }
 
-/// Both settings in one message.
+/// Encodes one message that sets both focus and white balance.
 pub fn all(settings: &Settings) -> Vec<u8> {
     both(settings).encode()
 }
 
-/// Both settings as the bare structure a pipeline takes for the camera's
-/// starting state.
+/// Encodes focus and white balance as a bare `RawCameraControl`, the form the
+/// pipeline takes for the camera's initial state.
 pub fn initial(settings: &Settings) -> Vec<u8> {
     both(settings).structure()
 }
@@ -53,14 +54,14 @@ fn both(settings: &Settings) -> Message {
     message
 }
 
-/// The structure with no commands in it.
+/// Encodes a `RawCameraControl` with no commands set.
 #[cfg(test)]
 pub fn untouched() -> Vec<u8> {
     Message::default().structure()
 }
 
-/// The fields of `RawCameraControl` this app sets. The firmware only reads
-/// a field when its bit in `commands` is set.
+/// The fields of `RawCameraControl` the application sets. The firmware only
+/// acts on a field whose bit is set in `commands`.
 struct Message {
     commands: u64,
     focus_mode: u8,
@@ -99,11 +100,13 @@ impl Message {
             self.white_balance_mode = AWB_AUTO;
         } else {
             self.commands |= 1 << WB_COLOR_TEMP;
-            self.white_balance = settings.white_balance.clamp(WHITE_BALANCE_MIN, WHITE_BALANCE_MAX);
+            self.white_balance = settings
+                .white_balance
+                .clamp(WHITE_BALANCE_MIN, WHITE_BALANCE_MAX);
         }
     }
 
-    /// `RawCameraControl` in libnop encoding.
+    /// Encodes the `RawCameraControl` structure.
     fn structure(&self) -> Vec<u8> {
         let mut out = Vec::new();
         structure(&mut out, 29);
@@ -125,7 +128,7 @@ impl Message {
         out
     }
 
-    /// The structure as a message: followed by its type and length.
+    /// Encodes the structure as a message, by appending its type and length.
     fn encode(&self) -> Vec<u8> {
         let mut out = self.structure();
         let length = out.len() as u32;
@@ -135,7 +138,8 @@ impl Message {
     }
 }
 
-/// Members left at zero. Zero is one byte in every integer and boolean type.
+/// Appends `count` members with the value zero, which every libnop integer and
+/// boolean type encodes as a single zero byte.
 fn zeros(out: &mut Vec<u8>, count: usize) {
     out.resize(out.len() + count, 0);
 }
@@ -145,10 +149,14 @@ mod tests {
     use super::*;
 
     fn hex(text: &str) -> Vec<u8> {
-        let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        let digits: Vec<u8> =
+            text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
         digits
             .chunks(2)
-            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16)
+                    .unwrap()
+            })
             .collect()
     }
 

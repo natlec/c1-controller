@@ -12,18 +12,20 @@ use adw::prelude::*;
 use gtk::glib;
 
 fn main() -> glib::ExitCode {
-    let app = adw::Application::builder().application_id(window::APP_ID).build();
+    let app =
+        adw::Application::builder().application_id(window::APP_ID).build();
     app.connect_startup(|_| {
-        adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
+        adw::StyleManager::default()
+            .set_color_scheme(adw::ColorScheme::ForceDark);
     });
-    // Starting the app again while it is running in the background brings
-    // its window back.
+    // The application is single-instance. Launching it again activates the
+    // running instance, which shows its window if it was hidden.
     app.connect_activate(|app| match app.windows().first() {
         Some(window) => window.present(),
         None => window::build(app),
     });
-    // Quit on Ctrl+C or a polite kill the way the menu does, so that a
-    // camera in use is handed back properly.
+    // Handle SIGINT and SIGTERM through the quit action, so the camera is
+    // handed back before the process exits.
     for signal in [libc::SIGINT, libc::SIGTERM] {
         let app = app.clone();
         glib_unix::unix_signal_add_local(signal, move || {

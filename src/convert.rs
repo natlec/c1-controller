@@ -1,4 +1,5 @@
-//! Camera pixel formats to packed RGB, for the preview.
+//! Conversion from the camera's YCbCr pixel formats to packed RGB, for the
+//! preview.
 
 use crate::v4l2;
 
@@ -15,7 +16,8 @@ pub struct Matrix {
 }
 
 impl Matrix {
-    /// Pick the matrix the driver reported with the negotiated format.
+    /// Selects the matrix and range the driver reported for the negotiated
+    /// format.
     pub fn for_format(pix: &v4l2::PixFormat) -> Self {
         let bt709 = match pix.ycbcr_enc {
             0 => pix.colorspace == v4l2::COLORSPACE_REC709,
@@ -49,7 +51,8 @@ impl Matrix {
 
     #[inline]
     fn rgb(&self, y: u8, u: u8, v: u8, out: &mut [u8; 3]) {
-        let y = (i32::from(y) - self.y_offset) * self.y_scale + (1 << (SHIFT - 1));
+        let y =
+            (i32::from(y) - self.y_offset) * self.y_scale + (1 << (SHIFT - 1));
         let u = i32::from(u) - 128;
         let v = i32::from(v) - 128;
         out[0] = ((y + self.rv * v) >> SHIFT).clamp(0, 255) as u8;
@@ -58,17 +61,28 @@ impl Matrix {
     }
 }
 
-/// An RGB picture, three bytes per pixel, no row padding.
+/// An RGB image with three bytes per pixel and no row padding.
 pub struct Rgb {
     pub width: usize,
     pub height: usize,
     pub data: Vec<u8>,
 }
 
-/// Convert NV12 (a luma plane followed by interleaved half-size chroma).
-/// `step` of 2 halves the output size, which keeps a 4K preview cheap.
-/// Returns `None` if the buffer is too short for the stated size.
-pub fn nv12(src: &[u8], width: usize, height: usize, stride: usize, step: usize, m: &Matrix) -> Option<Rgb> {
+/// Converts NV12: a luma plane followed by a half-height plane of interleaved
+/// Cb and Cr.
+///
+/// `step` subsamples the output: 2 halves each dimension, which keeps a 4K
+/// preview cheap. A `step` of 0 is treated as 1. Returns `None` if `src` is too
+/// short for the stated size.
+pub fn nv12(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    step: usize,
+    m: &Matrix,
+) -> Option<Rgb> {
+    let step = step.max(1);
     let stride = stride.max(width);
     let (width, height) = (width & !1, height & !1);
     if width == 0 || height == 0 || src.len() < stride * height * 3 / 2 {
@@ -87,15 +101,20 @@ pub fn nv12(src: &[u8], width: usize, height: usize, stride: usize, step: usize,
             m.rgb(y_row[sx], c_row[c], c_row[c + 1], px);
         }
     }
-    Some(Rgb {
-        width: ow,
-        height: oh,
-        data,
-    })
+    Some(Rgb { width: ow, height: oh, data })
 }
 
-/// Convert YUYV (two pixels in four bytes: Y0 U Y1 V).
-pub fn yuyv(src: &[u8], width: usize, height: usize, stride: usize, step: usize, m: &Matrix) -> Option<Rgb> {
+/// Converts YUYV, which packs two pixels into four bytes: Y0, Cb, Y1, Cr.
+/// `step` and the return value are as for [`nv12`].
+pub fn yuyv(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    step: usize,
+    m: &Matrix,
+) -> Option<Rgb> {
+    let step = step.max(1);
     let stride = stride.max(width * 2);
     let width = width & !1;
     if width == 0 || height == 0 || src.len() < stride * height {
@@ -111,11 +130,7 @@ pub fn yuyv(src: &[u8], width: usize, height: usize, stride: usize, step: usize,
             m.rgb(line[sx * 2], line[pair + 1], line[pair + 3], px);
         }
     }
-    Some(Rgb {
-        width: ow,
-        height: oh,
-        data,
-    })
+    Some(Rgb { width: ow, height: oh, data })
 }
 
 #[cfg(test)]
@@ -130,7 +145,8 @@ mod tests {
     fn nv12_known_colours() {
         let m = Matrix::new(false, false);
         // 2x2 frames: four luma bytes, one U/V pair.
-        let white = nv12(&[235, 235, 235, 235, 128, 128], 2, 2, 2, 1, &m).unwrap();
+        let white =
+            nv12(&[235, 235, 235, 235, 128, 128], 2, 2, 2, 1, &m).unwrap();
         assert!(near(&white.data[..3], [255, 255, 255]));
         let black = nv12(&[16, 16, 16, 16, 128, 128], 2, 2, 2, 1, &m).unwrap();
         assert!(near(&black.data[..3], [0, 0, 0]));

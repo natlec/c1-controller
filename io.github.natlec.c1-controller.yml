@@ -10,14 +10,14 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --share=ipc
-  # Only used to download the camera's firmware from Luxonis, once, after
-  # the user agrees to it.
+  # Used once, to download the camera's firmware from Luxonis after the user
+  # accepts the prompt.
   - --share=network
-  # To offer the status icon. Without a name of its own on the bus, which
-  # the app does without when sandboxed, this is all the icon needs.
+  # The status icon. In the sandbox it registers under the connection's
+  # unique name, so no --own-name is needed.
   - --talk-name=org.kde.StatusNotifierWatcher
-  # Webcam nodes (/dev/video*). Flatpak has no narrower permission that
-  # still allows changing camera controls.
+  # /dev/video* and the camera's node under /dev/bus/usb. Flatpak has no
+  # narrower device permission that allows setting camera controls.
   - --device=all
 
 build-options:
@@ -29,8 +29,8 @@ modules:
   - name: c1-control
     buildsystem: simple
     build-options:
-      # Lets cargo download the crates pinned in Cargo.lock. Fine for a local
-      # build; Flathub would need them vendored instead.
+      # cargo downloads the crates pinned in Cargo.lock. Acceptable for a
+      # local build. Flathub would require them to be vendored.
       build-args:
         - --share=network
     build-commands:

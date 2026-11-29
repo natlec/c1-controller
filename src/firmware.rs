@@ -1,12 +1,12 @@
-//! The DepthAI firmware the camera runs while focus and white balance are
-//! adjustable. It is loaded into the camera's memory and is gone when the
-//! camera loses power; nothing is written to its flash.
+//! The DepthAI firmware image loaded into the camera when it is unlocked.
 //!
-//! Only one build is accepted: the one this program was written against,
-//! which is also the build Opal's own application loads. It comes from
-//! Luxonis, the firmware's maker, inside an archive. Both the archive and
-//! the firmware in it are checked against hashes fixed here, so neither the
-//! network nor the server is trusted with what reaches the camera.
+//! Only one build is accepted: the one the application was written and tested
+//! against, which is also the build Opal's own software loaded. It is
+//! distributed by Luxonis inside a `.tar.xz` archive.
+//!
+//! The archive and the firmware inside it are each checked against a SHA-256
+//! fixed in this file. Neither the network nor the server is trusted with what
+//! gets loaded into the camera.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -17,35 +17,43 @@ use gtk::gio::prelude::*;
 use sha2::{Digest, Sha256};
 use soup::prelude::*;
 
-/// The firmware's name inside the archive, and the name it is saved under.
+/// The firmware's file name, both inside the archive and on disk.
 pub const NAME: &str = "depthai-device-openvino-2021.4-26f3d76548489ac14bc1c8ea9ef5ffc842e8adf7.cmd";
 const SIZE: u64 = 25_205_008;
-const SHA256: &str = "a31f3b0f4284ba6352e83f6abae26539098553db5cab9a62294fa37935281f7c";
+const SHA256: &str =
+    "a31f3b0f4284ba6352e83f6abae26539098553db5cab9a62294fa37935281f7c";
 
 pub const ARCHIVE_HOST: &str = "artifacts.luxonis.com";
 const ARCHIVE_URL: &str = "https://artifacts.luxonis.com/artifactory/luxonis-myriad-snapshot-local/depthai-device-side/\
     26f3d76548489ac14bc1c8ea9ef5ffc842e8adf7/depthai-device-fwp-26f3d76548489ac14bc1c8ea9ef5ffc842e8adf7.tar.xz";
 const ARCHIVE_SIZE: usize = 8_367_992;
-const ARCHIVE_SHA256: &str = "1c036d6a0434a200b09cca7bbfca2139479e0c9270392ecff12b335e04dae847";
+const ARCHIVE_SHA256: &str =
+    "1c036d6a0434a200b09cca7bbfca2139479e0c9270392ecff12b335e04dae847";
 
-/// `$XDG_DATA_HOME/c1-controller/`[`NAME`], falling back to `~/.local/share`.
+/// Returns `$XDG_DATA_HOME/c1-controller/`[`NAME`], falling back to
+/// `~/.local/share`. Returns `None` if neither variable is an absolute path.
 pub fn path() -> Option<PathBuf> {
-    let absolute = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
-    let data = absolute("XDG_DATA_HOME").or_else(|| Some(absolute("HOME")?.join(".local/share")))?;
+    let absolute = |name| {
+        std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute())
+    };
+    let data = absolute("XDG_DATA_HOME")
+        .or_else(|| Some(absolute("HOME")?.join(".local/share")))?;
     Some(data.join("c1-controller").join(NAME))
 }
 
-/// Whether a file of the right size is there. Cheap enough to ask from the
-/// UI thread; [`load`] does the real check.
+/// Returns whether a file of the expected size exists at `path`.
+///
+/// This only checks metadata, so it is cheap enough for the UI thread. [`load`]
+/// verifies the contents.
 pub fn installed(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() == SIZE)
 }
 
-/// The firmware, or `InvalidData` if the file is not exactly the expected
-/// build.
+/// Reads and verifies the firmware. Fails with `InvalidData` if the file is not
+/// the expected build.
 pub fn load(path: &Path) -> io::Result<Vec<u8>> {
     let file = File::open(path)?;
-    // Check the size first, so a wrong file is never read into memory.
+    // Check the size first so that an unrelated file is not read into memory.
     if file.metadata()?.len() != SIZE {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -55,43 +63,53 @@ pub fn load(path: &Path) -> io::Result<Vec<u8>> {
     Ok(firmware)
 }
 
-/// Download the archive from Luxonis (8 MB) and save the firmware in it at
-/// `path`. Blocks; `cancel` stops it from another thread. Nothing is saved
-/// unless every check passes.
+/// Downloads the archive from Luxonis (8 MB), verifies it, and saves the
+/// firmware it contains to `path`.
+///
+/// Blocks until done. `cancel` aborts it from another thread. Nothing is
+/// written unless every check passes.
 pub fn download(path: &Path, cancel: &gio::Cancellable) -> io::Result<()> {
     let archive = fetch(cancel)?;
-    // Checked before it is unpacked, so the code below only ever reads the
-    // one archive it was tested with.
+    // Verify the archive before unpacking it, so the decompressor and tar
+    // reader only ever see the known archive.
     verify(&archive, ARCHIVE_SHA256)?;
     let mut unpacked = Vec::new();
-    lzma_rs::xz_decompress(&mut archive.as_slice(), &mut unpacked).map_err(|_| invalid())?;
+    lzma_rs::xz_decompress(&mut archive.as_slice(), &mut unpacked)
+        .map_err(|_| invalid())?;
     let firmware = member(&unpacked, NAME).ok_or_else(invalid)?;
     verify(firmware, SHA256)?;
 
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory)?;
     }
-    // Written under another name first, so a crash cannot leave half a file.
+    // Write to a temporary name and rename, so a crash cannot leave a truncated
+    // file at `path`.
     let partial = path.with_extension("part");
     fs::write(&partial, firmware)?;
     fs::rename(&partial, path)
 }
 
-/// The archive's bytes. Stops reading once more has arrived than the
-/// archive is known to hold.
+/// Fetches the archive. Stops reading once the response exceeds the archive's
+/// known size.
 fn fetch(cancel: &gio::Cancellable) -> io::Result<Vec<u8>> {
-    let failed = |error: gtk::glib::Error| io::Error::other(error.message().to_string());
-    // The timeout is for a connection that goes quiet, in seconds.
+    let failed =
+        |error: gtk::glib::Error| io::Error::other(error.message().to_string());
+    // Idle timeout for the connection, in seconds.
     let session = soup::Session::builder().timeout(30).build();
-    let message = soup::Message::new("GET", ARCHIVE_URL).map_err(|error| io::Error::other(error.to_string()))?;
+    let message = soup::Message::new("GET", ARCHIVE_URL)
+        .map_err(|error| io::Error::other(error.to_string()))?;
     let stream = session.send(&message, Some(cancel)).map_err(failed)?;
     if message.status() != soup::Status::Ok {
-        return Err(io::Error::other(format!("the server answered {:?}", message.status())));
+        return Err(io::Error::other(format!(
+            "the server answered {:?}",
+            message.status()
+        )));
     }
     let mut archive = Vec::with_capacity(ARCHIVE_SIZE);
     let mut chunk = [0; 1 << 16];
     loop {
-        let count = stream.read(&mut chunk[..], Some(cancel)).map_err(failed)?;
+        let count =
+            stream.read(&mut chunk[..], Some(cancel)).map_err(failed)?;
         archive.extend_from_slice(&chunk[..count]);
         if count == 0 {
             return Ok(archive);
@@ -102,19 +120,23 @@ fn fetch(cancel: &gio::Cancellable) -> io::Result<Vec<u8>> {
     }
 }
 
-/// The contents of the regular file `name` in a tar archive.
+/// Returns the contents of the regular file `name` in a tar archive, or `None`
+/// if it is absent or the archive is malformed.
 fn member<'a>(tar: &'a [u8], name: &str) -> Option<&'a [u8]> {
     const BLOCK: usize = 512;
     let mut rest = tar;
     loop {
         let (header, after) = rest.split_at_checked(BLOCK)?;
-        // Text fields end at the first NUL. Two empty blocks end the archive.
-        let text = |field: &'a [u8]| field.split(|&byte| byte == 0).next().unwrap_or_default();
+        // Text fields are NUL-terminated. An entry with an empty name marks the
+        // end of the archive.
+        let text = |field: &'a [u8]| {
+            field.split(|&byte| byte == 0).next().unwrap_or_default()
+        };
         let entry = text(&header[..100]);
         if entry.is_empty() {
             return None;
         }
-        // The size is octal digits.
+        // The size field is ASCII octal.
         let size = std::str::from_utf8(text(&header[124..136])).ok()?;
         let size = usize::from_str_radix(size.trim(), 8).ok()?;
         let regular = matches!(header[156], b'0' | 0);
@@ -155,7 +177,7 @@ mod tests {
             verify(b"not firmware", SHA256).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
-        // Wrong size: refused without being read.
+        // A file of the wrong size is rejected without being read.
         let error = load(Path::new("/proc/self/exe")).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(!installed(Path::new("/proc/self/exe")));
@@ -165,7 +187,8 @@ mod tests {
     fn tar_entry(name: &str, kind: u8, data: &[u8]) -> Vec<u8> {
         let mut entry = vec![0; 512];
         entry[..name.len()].copy_from_slice(name.as_bytes());
-        entry[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
+        entry[124..135]
+            .copy_from_slice(format!("{:011o}", data.len()).as_bytes());
         entry[156] = kind;
         entry.extend_from_slice(data);
         entry.resize(512 + data.len().next_multiple_of(512), 0);
@@ -198,15 +221,23 @@ mod tests {
         assert_eq!(member(&nonsense, "wanted"), None);
     }
 
-    /// Needs the network: `cargo test -- --ignored --nocapture downloads`.
+    /// Downloads the real archive. Needs network access:
+    ///
+    /// ```text
+    /// cargo test -- --ignored --nocapture downloads
+    /// ```
     #[test]
     #[ignore = "downloads 8 MB from Luxonis"]
     fn downloads_and_verifies() {
-        let directory = std::env::temp_dir().join(format!("c1-controller-download-{}", std::process::id()));
+        let directory = std::env::temp_dir()
+            .join(format!("c1-controller-download-{}", std::process::id()));
         let path = directory.join(NAME);
         let start = std::time::Instant::now();
         download(&path, &gio::Cancellable::new()).unwrap();
-        eprintln!("downloaded and unpacked in {:.1} s", start.elapsed().as_secs_f32());
+        eprintln!(
+            "downloaded and unpacked in {:.1} s",
+            start.elapsed().as_secs_f32()
+        );
         assert!(installed(&path));
         assert_eq!(load(&path).unwrap().len() as u64, SIZE);
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);

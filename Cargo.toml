@@ -8,7 +8,7 @@ description = "Libadwaita application for the Opal C1 webcam"
 gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
 libc = "0.2"
-# Already in the tree through glib; used to hand preview frames to the UI thread
+# Both are already dependencies of glib. Used for channels to the UI thread.
 futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false }
 sha2 = "0.11.2"
@@ -23,3 +23,21 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[lints.clippy]
+disallowed_macros = "warn"
+disallowed_methods = "warn"
+disallowed_names = "warn"
+disallowed_types = "warn"
+iter_cloned_collect = "warn"
+iter_next_slice = "warn"
+iter_nth = "warn"
+iter_nth_zero = "warn"
+iter_skip_next = "warn"
+len_zero = "warn"
+redundant_field_names = "warn"
+declare_interior_mutable_const = "warn"
+# Prefer explicit conversions to `as` where the conversion cannot lose
+# anything.
+cast_lossless = "warn"
+literal_string_with_formatting_args = "warn"
