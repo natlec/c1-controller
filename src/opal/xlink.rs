@@ -15,27 +15,34 @@
 //! are bounded and unknown message kinds end the link.
 
 use std::collections::VecDeque;
-use std::io;
 use std::time::{Duration, Instant};
 
-use crate::linux::usbfs::Pipe;
+use crate::linux::usb::{self, Pipe};
 
 /// The transfer-oriented channel a [`Link`] runs over.
 pub trait Transport {
     /// Writes all of `data` in one transfer.
-    fn write(&self, data: &[u8], timeout: Duration) -> io::Result<()>;
+    fn write(&self, data: &[u8], timeout: Duration) -> Result<(), usb::Error>;
 
     /// Reads one transfer of at most `buffer.len()` bytes. Returns
-    /// `ErrorKind::TimedOut` if none arrives in time.
-    fn read(&self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize>;
+    /// `usb::Error::Timeout` if none arrives in time.
+    fn read(
+        &self,
+        buffer: &mut [u8],
+        timeout: Duration,
+    ) -> Result<usize, usb::Error>;
 }
 
 impl Transport for Pipe {
-    fn write(&self, data: &[u8], timeout: Duration) -> io::Result<()> {
+    fn write(&self, data: &[u8], timeout: Duration) -> Result<(), usb::Error> {
         Pipe::write(self, data, timeout)
     }
 
-    fn read(&self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
+    fn read(
+        &self,
+        buffer: &mut [u8],
+        timeout: Duration,
+    ) -> Result<usize, usb::Error> {
         Pipe::read(self, buffer, timeout)
     }
 }
@@ -44,7 +51,7 @@ impl Transport for Pipe {
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("USB transfer failed")]
-    Usb(#[source] io::Error),
+    Usb(#[source] usb::Error),
     #[error("the device did not answer in time")]
     TimedOut,
     #[error("the device refused the request")]
@@ -57,11 +64,10 @@ pub enum Error {
     TooLong,
 }
 
-impl From<io::Error> for Error {
-    /// A [`Transport`] reports a timeout as `ErrorKind::TimedOut`.
-    fn from(error: io::Error) -> Self {
-        match error.kind() {
-            io::ErrorKind::TimedOut => Error::TimedOut,
+impl From<usb::Error> for Error {
+    fn from(error: usb::Error) -> Self {
+        match error {
+            usb::Error::Timeout => Error::TimedOut,
             _ => Error::Usb(error),
         }
     }
@@ -614,7 +620,7 @@ mod tests {
     }
 
     impl Transport for &Device {
-        fn write(&self, data: &[u8], _: Duration) -> io::Result<()> {
+        fn write(&self, data: &[u8], _: Duration) -> Result<(), usb::Error> {
             if let Some(header) = self.awaiting.take() {
                 assert_eq!(data.len(), header.size as usize, "payload length");
                 self.hears(header, data.to_vec());
@@ -630,10 +636,14 @@ mod tests {
             Ok(())
         }
 
-        fn read(&self, buffer: &mut [u8], _: Duration) -> io::Result<usize> {
+        fn read(
+            &self,
+            buffer: &mut [u8],
+            _: Duration,
+        ) -> Result<usize, usb::Error> {
             let Some(transfer) = self.outgoing.borrow_mut().pop_front() else {
                 std::thread::sleep(Duration::from_millis(1));
-                return Err(io::ErrorKind::TimedOut.into());
+                return Err(usb::Error::Timeout);
             };
             assert!(
                 transfer.len() <= buffer.len(),
@@ -660,11 +670,15 @@ mod tests {
         // A device that accepts the ping and never responds.
         struct Mute;
         impl Transport for Mute {
-            fn write(&self, _: &[u8], _: Duration) -> io::Result<()> {
+            fn write(&self, _: &[u8], _: Duration) -> Result<(), usb::Error> {
                 Ok(())
             }
-            fn read(&self, _: &mut [u8], _: Duration) -> io::Result<usize> {
-                Err(io::ErrorKind::TimedOut.into())
+            fn read(
+                &self,
+                _: &mut [u8],
+                _: Duration,
+            ) -> Result<usize, usb::Error> {
+                Err(usb::Error::Timeout)
             }
         }
         let error =
@@ -817,7 +831,11 @@ mod tests {
         // Clears `ACKNOWLEDGED` on every write response.
         struct Refusing<'a>(&'a Device);
         impl Transport for Refusing<'_> {
-            fn write(&self, data: &[u8], timeout: Duration) -> io::Result<()> {
+            fn write(
+                &self,
+                data: &[u8],
+                timeout: Duration,
+            ) -> Result<(), usb::Error> {
                 self.0.write(data, timeout)?;
                 let mut outgoing = self.0.outgoing.borrow_mut();
                 if let Some(last) = outgoing
@@ -832,7 +850,7 @@ mod tests {
                 &self,
                 buffer: &mut [u8],
                 timeout: Duration,
-            ) -> io::Result<usize> {
+            ) -> Result<usize, usb::Error> {
                 self.0.read(buffer, timeout)
             }
         }

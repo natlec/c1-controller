@@ -22,9 +22,10 @@
 //! is the transport, and [`image`], [`pipeline`], [`rpc`], [`control`] and
 //! [`libnop`] encode what is sent over it.
 
-use std::io;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+use crate::linux::usb;
 
 mod control;
 mod hand_back;
@@ -54,7 +55,7 @@ pub enum Error {
     /// A device node could not be opened, or a transfer outside an XLink
     /// connection failed.
     #[error("USB error")]
-    Usb(#[from] io::Error),
+    Usb(#[from] usb::Error),
     #[error(transparent)]
     Link(#[from] xlink::Error),
     #[error("could not connect to the firmware")]
@@ -81,11 +82,11 @@ pub enum Error {
 }
 
 impl Error {
-    /// Returns the error from the system call that failed, if one did.
-    fn os(&self) -> Option<&io::Error> {
+    /// Returns the USB error behind this one, if there is one.
+    fn usb(&self) -> Option<usb::Error> {
         match self {
             Error::Usb(error) | Error::Link(xlink::Error::Usb(error)) => {
-                Some(error)
+                Some(*error)
             }
             _ => None,
         }
@@ -94,46 +95,31 @@ impl Error {
     /// Returns whether the user lacks access to the camera's USB device
     /// node.
     pub fn permission_denied(&self) -> bool {
-        self.os().is_some_and(|error| {
-            error.kind() == io::ErrorKind::PermissionDenied
-        })
+        self.usb() == Some(usb::Error::Access)
     }
 
     /// Returns whether this is an error a USB device produces as it
-    /// disconnects.
+    /// disconnects. libusb reports some of those as plain I/O errors.
     pub fn disconnected(&self) -> bool {
-        let code = self.os().and_then(io::Error::raw_os_error);
-        matches!(code, Some(libc::ESHUTDOWN | libc::ENODEV | libc::EPROTO))
+        matches!(self.usb(), Some(usb::Error::NoDevice | usb::Error::Io))
     }
 
     /// Returns whether this is an error a device can produce while it is
     /// appearing or disconnecting, and that may not recur on a retry.
     fn transient(&self) -> bool {
-        use io::ErrorKind::{NotFound, PermissionDenied, TimedOut};
-        if matches!(self, Error::Link(xlink::Error::TimedOut)) {
-            return true;
-        }
-        let Some(error) = self.os() else { return false };
-        matches!(error.kind(), TimedOut | NotFound | PermissionDenied)
+        use usb::Error::{Access, Busy, Io, NoDevice, NotFound, Timeout};
+        matches!(self, Error::Link(xlink::Error::TimedOut))
             || matches!(
-                error.raw_os_error(),
-                Some(
-                    libc::ESHUTDOWN
-                        | libc::ENODEV
-                        | libc::EPROTO
-                        | libc::EIO
-                        | libc::ENXIO
-                        | libc::EBUSY
-                )
+                self.usb(),
+                Some(Access | Busy | Io | NoDevice | NotFound | Timeout)
             )
     }
 }
 
 /// How long a newly enumerated device is allowed to fail in transient ways.
 ///
-/// A device that has just appeared can reject transfers (`ESHUTDOWN`), and
-/// for an unprivileged user udev has not yet applied the access rule to its
-/// node (`EACCES`).
+/// A device that has just appeared can reject transfers, and for an
+/// unprivileged user udev has not yet applied the access rule to its node.
 const GRACE: Duration = Duration::from_secs(5);
 const POLL_PAUSE: Duration = Duration::from_millis(50);
 
@@ -156,13 +142,12 @@ fn trace(what: impl FnOnce() -> String) {
 /// Fault injection for tests.
 #[cfg(test)]
 pub mod faults {
-    use std::io;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use super::Error;
+    use super::{Error, usb};
 
     /// The number of upcoming attempts to connect to the firmware that fail
-    /// with `ESHUTDOWN`.
+    /// with a USB I/O error.
     pub static REFUSED_CONNECTIONS: AtomicU32 = AtomicU32::new(0);
     /// The number of upcoming firmware starts reported as stalled.
     pub static STALLED_STARTS: AtomicU32 = AtomicU32::new(0);
@@ -182,7 +167,7 @@ pub mod faults {
 
     pub fn connection() -> Result<(), Error> {
         if take(&REFUSED_CONNECTIONS) {
-            Err(Error::Usb(io::Error::from_raw_os_error(libc::ESHUTDOWN)))
+            Err(Error::Usb(usb::Error::Io))
         } else {
             Ok(())
         }

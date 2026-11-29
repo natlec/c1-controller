@@ -616,8 +616,8 @@ fn the_output_size_changes_twelve_times_running() {
     finish(start);
 }
 
-/// Makes the next `count` attempts to connect to the firmware fail with
-/// `ESHUTDOWN`. Dropping it clears the fault.
+/// Makes the next `count` attempts to connect to the firmware fail with a USB
+/// I/O error. Dropping it clears the fault.
 struct Refusing;
 
 impl Refusing {
@@ -635,7 +635,7 @@ impl Drop for Refusing {
     }
 }
 
-/// Injects `ESHUTDOWN` on the first attempts to connect to the firmware, which
+/// Injects a USB I/O error on the first attempts to connect to the firmware, which
 /// a device that has just enumerated can return. Unlocking and resizing have to
 /// retry and succeed. Filter: `refuses_at_first`. About 30 s.
 #[test]
@@ -706,7 +706,7 @@ fn a_failed_unlock_is_reported_handed_back_and_can_be_tried_again() {
     );
     assert!(
         error.contains("could not connect to the firmware")
-            && error.contains("os error 108"),
+            && error.contains("USB error"),
         "{error}"
     );
     // The error is reported before the camera has returned to its factory app.

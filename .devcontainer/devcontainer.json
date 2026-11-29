@@ -19,6 +19,10 @@
   // The host's Wayland socket, so `cargo run` opens a window on the desktop.
   "mounts": [
     "source=${localEnv:XDG_RUNTIME_DIR}/${localEnv:WAYLAND_DISPLAY:wayland-0},target=/run/user/0/wayland-0,type=bind",
+    // The host's PipeWire socket, for trying a PipeWire preview. Nothing in
+    // the application uses it yet. PipeWire has to be running on the host
+    // when the container starts.
+    "source=${localEnv:XDG_RUNTIME_DIR}/pipewire-0,target=/run/user/0/pipewire-0,type=bind",
     // Read-only stops the container removing the host's device nodes; the
     // devices themselves can still be opened for writing.
     "source=/dev/bus/usb,target=/dev/bus/usb,type=bind,readonly",

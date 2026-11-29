@@ -27,7 +27,7 @@ use super::uvc::{self, UvcCamera};
 use super::{Camera, Control, Error, Group, Prompt};
 use crate::error::chain;
 use crate::firmware;
-use crate::linux::usbfs::Device;
+use crate::linux::usb::Device;
 use crate::linux::v4l2;
 use crate::opal::{self, NotRestored, Reboots, Session, image};
 use crate::settings::{SIZES, Settings, WHITE_BALANCE_MAX, WHITE_BALANCE_MIN};

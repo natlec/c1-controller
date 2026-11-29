@@ -17,7 +17,7 @@ use std::sync::mpsc;
 use super::session::STREAM_STARTED;
 use super::stage::enter_boot_rom;
 use super::*;
-use crate::linux::usbfs::{self, Device};
+use crate::linux::usb::{self, Device};
 use crate::linux::v4l2;
 use crate::settings::Settings;
 
@@ -54,7 +54,7 @@ fn factory_app_reboots_to_bootloader_and_back() {
         let elapsed = start.elapsed().as_secs_f32();
         match &now {
             Some((stage, device)) => {
-                let access = usbfs::open(device).map(|_| "opens read-write");
+                let access = usb::open(device).map(|_| "opens read-write");
                 eprintln!("+{elapsed:.2} s: {stage:?} {device:x?} {access:?}");
                 bootloader |= *stage == Stage::Bootloader;
                 returned =
@@ -692,32 +692,28 @@ fn every_output_size_streams_at_full_rate() {
     finish(&mut rig.0, start);
 }
 
-fn error(code: i32) -> Error {
-    Error::Usb(io::Error::from_raw_os_error(code))
-}
-
 fn refused() -> Error {
     Error::Refused { call: "buildPipeline", text: String::new() }
 }
 
 #[test]
 fn passing_errors_are_told_from_lasting_ones() {
-    for code in [
-        libc::ESHUTDOWN,
-        libc::ENODEV,
-        libc::EPROTO,
-        libc::EACCES,
-        libc::ENOENT,
-        libc::ETIMEDOUT,
-        libc::EBUSY,
+    use usb::Error as Usb;
+    for cause in [
+        Usb::NoDevice,
+        Usb::Io,
+        Usb::Access,
+        Usb::NotFound,
+        Usb::Timeout,
+        Usb::Busy,
     ] {
-        assert!(error(code).transient(), "{code} is worth another try");
+        assert!(Error::Usb(cause).transient(), "{cause:?} may pass");
         // The same failure inside an XLink exchange.
-        let inside = xlink::Error::from(io::Error::from_raw_os_error(code));
-        assert!(Error::Link(inside).transient(), "{code} on the link");
+        let inside = Error::Link(xlink::Error::from(cause));
+        assert!(inside.transient(), "{cause:?} on the link");
     }
-    for code in [libc::EINVAL, libc::ENOMEM, libc::ECONNREFUSED, libc::ERANGE] {
-        assert!(!error(code).transient(), "{code} is not");
+    for cause in [Usb::InvalidParam, Usb::NoMem, Usb::Pipe, Usb::Overflow] {
+        assert!(!Error::Usb(cause).transient(), "{cause:?} will not");
     }
     assert!(Error::Link(xlink::Error::TimedOut).transient());
     for lasting in [
@@ -733,25 +729,25 @@ fn passing_errors_are_told_from_lasting_ones() {
 
 #[test]
 fn a_missing_permission_and_a_disconnection_are_recognized() {
-    assert!(error(libc::EACCES).permission_denied());
-    assert!(!error(libc::ENODEV).permission_denied());
+    use usb::Error as Usb;
+    assert!(Error::Usb(Usb::Access).permission_denied());
+    assert!(!Error::Usb(Usb::NoDevice).permission_denied());
     assert!(!refused().permission_denied());
-    for code in [libc::ESHUTDOWN, libc::ENODEV, libc::EPROTO] {
-        assert!(error(code).disconnected());
-        let inside = xlink::Error::from(io::Error::from_raw_os_error(code));
-        assert!(Error::Link(inside).disconnected());
+    for cause in [Usb::NoDevice, Usb::Io] {
+        assert!(Error::Usb(cause).disconnected());
+        assert!(Error::Link(xlink::Error::Usb(cause)).disconnected());
     }
-    assert!(!error(libc::EACCES).disconnected());
+    assert!(!Error::Usb(Usb::Access).disconnected());
     assert!(!Error::Link(xlink::Error::TimedOut).disconnected());
 }
 
 #[test]
 fn the_step_is_named_and_the_cause_kept() {
-    let named = Error::Connect(Box::new(error(libc::ESHUTDOWN)));
+    let named = Error::Connect(Box::new(Error::Usb(usb::Error::Io)));
     let text = crate::error::chain(&named);
     assert!(
         text.starts_with("could not connect to the firmware: ")
-            && text.contains("os error 108"),
+            && text.ends_with(&usb::Error::Io.to_string()),
         "{text}"
     );
     assert_eq!(

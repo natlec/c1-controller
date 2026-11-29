@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::xlink::Link;
 use super::{Error, GRACE, POLL_PAUSE, trace};
-use crate::linux::usbfs::{self, Device};
+use crate::linux::usb::{self, Device};
 
 /// Intel Movidius.
 const VENDOR: u16 = 0x03e7;
@@ -48,7 +48,7 @@ pub(super) fn find_next(reboots: &Reboots) -> Option<(Stage, Device)> {
 
 /// Returns every sysfs entry that looks like the camera.
 fn stages() -> Vec<(Stage, Device)> {
-    let devices = usbfs::devices(VENDOR).into_iter();
+    let devices = usb::devices(VENDOR).into_iter();
     devices.filter_map(|device| Some((stage(&device)?, device))).collect()
 }
 
@@ -156,7 +156,7 @@ pub fn reboot_to_bootloader(
     const REQUEST: u8 = 0xf5;
     const VALUE: u16 = 0x0da1;
 
-    let handle = usbfs::open(device)?;
+    let handle = usb::open(device)?;
     if !reboots.note(device, Instant::now()) {
         return Ok(());
     }
@@ -177,7 +177,7 @@ const USB_ROM_BOOT: [u8; 4] = 0u32.to_le_bytes();
 /// the packet, and if that request goes unanswered it restarts as a
 /// bootloader instead of entering the boot ROM.
 pub fn enter_boot_rom(bootloader: &Device) -> Result<(), Error> {
-    let pipe = usbfs::open(bootloader)?.claim_bulk(0)?;
+    let pipe = usb::open(bootloader)?.claim_bulk(0)?;
     let mut link = Link::connect(pipe, Duration::from_secs(3))?;
     // The bootloader accepts the command whether or not its watchdog is
     // fed, so a failure here is ignored.
@@ -206,7 +206,7 @@ pub fn upload(rom: &Device, image: &[u8]) -> Result<(), Error> {
     // bytes.
     const PACKET: usize = 512;
 
-    let pipe = usbfs::open(rom)?.claim_bulk(0)?;
+    let pipe = usb::open(rom)?.claim_bulk(0)?;
     for chunk in image.chunks(CHUNK) {
         pipe.write(chunk, TIMEOUT)?;
     }

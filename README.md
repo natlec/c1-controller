@@ -88,7 +88,8 @@ flatpak run io.github.natlec.c1-controller
 
 The first build downloads the GNOME 51 SDK and the Rust SDK extension. Cargo
 then fetches the crates pinned in `Cargo.lock`, which is why the manifest
-gives the build network access.
+gives the build network access. The application links to the runtime's
+libusb.
 
 Unlocking needs write access to the camera's USB device node. Install this
 udev rule on the host, then replug the camera:
@@ -128,8 +129,8 @@ or the camera was not replugged after installing it.
 
 ## Development
 
-The repository includes a devcontainer (Fedora 45 with Rust, GTK 4,
-libadwaita and libsoup headers). It mounts the host's Wayland socket, the
+The repository includes a devcontainer (Fedora 45 with Rust and the GTK 4,
+libadwaita, libsoup and libusb headers). It mounts the host's Wayland socket, the
 camera's video devices and `/dev/bus/usb`, so `cargo run` opens the window
 on the host's desktop. The camera has to be plugged in when the container
 starts. The firmware file and saved settings are kept in volumes;
@@ -173,9 +174,9 @@ The crate has four layers. Each depends only on the ones listed before it.
 
 | Path | Contents |
 |---|---|
-| `src/linux/` | Kernel interfaces. All `unsafe` code is here. |
-| `src/linux/usbfs.rs` | USB device access, for the camera's vendor interface. |
-| `src/linux/v4l2.rs` | Video devices: enumeration, controls and the capture stream. |
+| `src/linux/` | Devices as Linux presents them. |
+| `src/linux/usb.rs` | USB device listing from sysfs, and transfers through libusb, for the camera's vendor interface. |
+| `src/linux/v4l2.rs` | Video devices: enumeration, controls and the capture stream. All `unsafe` code is here. |
 | `src/opal.rs` | The Opal C1's vendor USB interface. Holds its error type and what the parts below share. |
 | `src/opal/stage.rs` | Boot stages: finding the camera and loading firmware into it. |
 | `src/opal/session.rs` | The session with running firmware. |

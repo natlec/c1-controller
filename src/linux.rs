@@ -1,7 +1,8 @@
-//! Linux kernel interfaces: usbfs for the camera's vendor USB interface and
-//! V4L2 for video devices.
+//! Devices as Linux presents them: USB for the camera's vendor interface
+//! and V4L2 for video.
 //!
-//! All `unsafe` code in the crate is in this module.
+//! All `unsafe` code in the crate is in [`v4l2`]. USB transfers go through
+//! libusb.
 
-pub mod usbfs;
+pub mod usb;
 pub mod v4l2;

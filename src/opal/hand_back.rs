@@ -10,7 +10,7 @@ use super::stage::{
     Reboots, Stage, VIDEO_NAME, find_next, listed, load_firmware,
     reboot_to_bootloader,
 };
-use crate::linux::usbfs::Device;
+use crate::linux::usb::Device;
 use crate::linux::v4l2;
 use crate::settings::Settings;
 

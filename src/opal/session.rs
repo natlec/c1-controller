@@ -10,7 +10,7 @@ use super::rpc::{self, Value};
 use super::stage::listed;
 use super::xlink::Link;
 use super::{Error, GRACE, POLL_PAUSE, control, pipeline, trace};
-use crate::linux::usbfs::{self, Device};
+use crate::linux::usb::{self, Device};
 use crate::settings::Settings;
 
 /// Logged by the firmware when its camera subsystem has started, normally
@@ -58,7 +58,7 @@ impl Session {
         let connect = || {
             #[cfg(test)]
             faults::connection()?;
-            let pipe = usbfs::open(firmware)?.claim_bulk(0)?;
+            let pipe = usb::open(firmware)?.claim_bulk(0)?;
             let mut link = Link::connect(pipe, Duration::from_secs(3))?;
             link.open_watchdog(128)?;
             let rpc = link.open_stream("__rpc_main", 5 << 20)?;
@@ -260,17 +260,12 @@ fn retrying<T>(
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-
     use super::*;
+    use crate::linux::usb::Error as Usb;
 
-    /// The OS error code a failed `retrying` ended with.
-    fn code(outcome: Result<(), Error>) -> Option<i32> {
-        outcome.unwrap_err().os().and_then(io::Error::raw_os_error)
-    }
-
-    fn error(code: i32) -> Error {
-        Error::Usb(io::Error::from_raw_os_error(code))
+    /// The USB error a failed `retrying` ended with.
+    fn cause(outcome: Result<(), Error>) -> Option<Usb> {
+        outcome.unwrap_err().usb()
     }
 
     #[test]
@@ -310,7 +305,7 @@ mod tests {
             || {
                 attempts += 1;
                 if attempts <= 3 {
-                    Err(error(libc::ESHUTDOWN))
+                    Err(Error::Usb(Usb::Io))
                 } else {
                     Ok(attempts)
                 }
@@ -327,10 +322,10 @@ mod tests {
             || true,
             || {
                 attempts += 1;
-                Err(error(libc::EINVAL))
+                Err(Error::Usb(Usb::InvalidParam))
             },
         );
-        assert_eq!((code(outcome), attempts), (Some(libc::EINVAL), 1));
+        assert_eq!((cause(outcome), attempts), (Some(Usb::InvalidParam), 1));
     }
 
     #[test]
@@ -342,11 +337,11 @@ mod tests {
             || true,
             || {
                 attempts += 1;
-                Err(error(libc::ESHUTDOWN))
+                Err(Error::Usb(Usb::Io))
             },
         );
         // The underlying error is returned, not a generic timeout.
-        assert_eq!(code(outcome), Some(libc::ESHUTDOWN));
+        assert_eq!(cause(outcome), Some(Usb::Io));
         assert!((3..=5).contains(&attempts), "{attempts} attempts");
         assert!(began.elapsed() < Duration::from_secs(1));
 
@@ -359,8 +354,8 @@ mod tests {
         let outcome: Result<(), Error> =
             retrying(Duration::from_secs(5), gone, || {
                 attempts += 1;
-                Err(error(libc::ENODEV))
+                Err(Error::Usb(Usb::NoDevice))
             });
-        assert_eq!((code(outcome), attempts), (Some(libc::ENODEV), 2));
+        assert_eq!((cause(outcome), attempts), (Some(Usb::NoDevice), 2));
     }
 }
