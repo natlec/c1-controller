@@ -9,7 +9,7 @@
 <p align="center">
   <b>
     <a href="#introduction">Introduction</a>&nbsp;&nbsp;/&nbsp;&nbsp;
-    <a href="#install">Install</a>&nbsp;&nbsp;/&nbsp;&nbsp;
+    <a href="#installation">Installation</a>&nbsp;&nbsp;/&nbsp;&nbsp;
     <a href="#development">Development</a>&nbsp;&nbsp;/&nbsp;&nbsp;
     <a href="#credits">Credits</a>
   </b>
@@ -31,7 +31,7 @@ Controller is a small GTK4/libadwaita application for the first-generation Opal 
 
 By default, Controller runs in the background when closed, and supports [AppIndicator and KStatusNotifierItem](https://extensions.gnome.org/extension/615/appindicator-support/) for those using the GNOME shell extension.
 
-## Install
+## Installation
 
 For some functionality, the Opal C1 requires loading the [DepthAI firmware](https://artifacts.luxonis.com/repositories/luxonis-myriad-snapshot-local) into the camera's RAM (similar to what Opal's original Composer software did). This can be enabled when first starting Controller via the optional download prompt. The download is verified by comparing the SHA256 hashes against the hashes embedded within Controller, and the firmware is cached locally at `~/.local/share/c1-controller/` for all future sessions.
 
@@ -60,14 +60,11 @@ To build and install the Flatpak from source:
 # Install Flatpak builder
 sudo dnf install flatpak-builder
 
-# Add FlatHub as a remote repository
-flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+# Within the root directory > Build and install Controller
+make flatpak
 
-# Within the root directory > Build Controller
-flatpak-builder --user --install --force-clean --install-deps-from=flathub build-dir io.github.natlec.c1-controller.yml
-
-# Within the root directory > Install Controller
-flatpak run io.github.natlec.c1-controller
+# Within the root directory > Run Controller
+make flatpak-run
 ```
 
 ## Development
@@ -78,16 +75,16 @@ For local development, the included DevContainer supplies all the necessary depe
 
 All test fixtures are listed under `src/opal/tests.rs` and `src/camera/c1/tests.rs`.
 
-To run all tests with a virtual demo camera (set with `C1_CONTROL_DEMO=1`):
+To run all tests which do not require a plugged-in Opal C1 camera:
 
 ```sh
-cargo test
+make test
 ```
 
 To run tests which require a plugged-in Opal C1 camera, you need to run them by name:
 
 ```sh
-cargo test -- --ignored --nocapture through_the_window
+make test-camera TEST=through_the_window
 ```
 
 ### Running
@@ -95,8 +92,14 @@ cargo test -- --ignored --nocapture through_the_window
 To run the Controller within the developer environment:
 
 ```sh
-cargo run --release
+# With a plugged-in Opal C1 camera
+make run
+
+# With a virtual demo camera
+make demo
 ```
+
+Run `make` to list all the available commands.
 
 ## Credits
 

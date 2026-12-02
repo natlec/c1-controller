@@ -1,7 +1,7 @@
 FROM registry.fedoraproject.org/fedora:45
 
 RUN dnf -y install --setopt=install_weak_deps=False \
-        cargo rust clippy rustfmt gcc git-core \
+        cargo rust clippy rustfmt gcc make git-core \
         gtk4-devel libadwaita-devel libsoup3-devel libusb1-devel \
         libglvnd-gles \
         gstreamer1-devel gstreamer1-plugins-base-devel \
