@@ -46,15 +46,15 @@ fmt-check: ## Check formatting
 
 .PHONY: lint
 lint: ## Run clippy and tests
-	cargo clippy --all-targets -- -D warnings
+	cargo clippy --locked --all-targets -- -D warnings
 
 .PHONY: test
 test: ## Run tests that don't need a camera
-	cargo test
+	cargo test --locked
 
 .PHONY: doc
 doc: ## Build internal documentation, failing on warnings
-	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items
+	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items
 
 ##@ Test with plugged-in Opal C1
 
