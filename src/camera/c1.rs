@@ -24,7 +24,7 @@ use gtk::gio;
 use gtk::gio::prelude::*;
 
 use super::uvc::{self, UvcCamera};
-use super::{Camera, Control, Error, Group, Prompt};
+use super::{Action, Camera, Control, Error, Group, Prompt};
 use crate::error::chain;
 use crate::firmware;
 use crate::linux::usb::Device;
@@ -305,6 +305,12 @@ impl Camera for C1Camera {
     fn set(&mut self, id: u32, value: i64) -> Result<(), Error> {
         match id {
             UNLOCK => match (value != 0, self.seen) {
+                // Without access to the USB device the unlock would fail
+                // a few seconds in. Tell the user how to get it instead.
+                (true, State::Factory) if opal::udev::missing() => {
+                    self.prompt = Some(access_prompt());
+                    Ok(())
+                }
                 (true, State::Factory) => match firmware::path() {
                     // Downloading needs the user's consent first.
                     Some(path) if !firmware::installed(&path) => {
@@ -438,8 +444,19 @@ fn download_prompt(path: &Path) -> Prompt {
             firmware::ARCHIVE_HOST
         ),
         accept: "_Download".into(),
-        id: DOWNLOAD_AND_UNLOCK,
-        value: 1,
+        action: Action::Set { id: DOWNLOAD_AND_UNLOCK, value: 1 },
+    }
+}
+
+fn access_prompt() -> Prompt {
+    Prompt {
+        heading: "Set Up Camera Access".into(),
+        body: "Focus and white balance are unlocked over the camera's USB connection, which \
+               Linux keeps closed to applications until a rule allows it. This is needed once.\n\n\
+               Run this command in a terminal, then switch the unlock on again:"
+            .into(),
+        accept: "_Copy Command".into(),
+        action: Action::Copy(opal::udev::install_command()),
     }
 }
 

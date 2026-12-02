@@ -38,14 +38,11 @@ For some functionality, the Opal C1 requires loading the [DepthAI firmware](http
 **Before continuing with the install and plugging-in the Opal C1 camera:** Controller requires a custom `udev` rule to access the camera's USB device node when uploading the DepthAI firmware to the Opal C1 memory bus:
 
 ```sh
-# Apply custom udev rule for Opal C1
-sudo tee /etc/udev/rules.d/70-opal-c1.rules <<'EOF'
-SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="03e7", ATTR{idProduct}=="f63b|f63c|f63d|2485", TAG+="uaccess"
-EOF
-
-# Reload device manager
-sudo udevadm control --reload
+# Within the root directory > Install custom udev rule
+make udev
 ```
+
+Without the rule, Controller prompts with instructions to install the rule when it first tries to unlock the camera.
 
 ### Install from Flatpak
 

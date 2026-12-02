@@ -76,6 +76,10 @@ mend: ## Recover camera when factory firmware keeps restarting
 
 ##@ Flatpak (on host, not in DevContainer)
 
+.PHONY: udev
+udev: ## Install udev rule that gives access to the Opal C1 (asks for sudo)
+	sh udev/install.sh
+
 .PHONY: flatpak-setup
 flatpak-setup: ## Add Flathub as remote for this user
 	flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo

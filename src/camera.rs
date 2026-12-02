@@ -185,17 +185,25 @@ pub trait Camera {
     }
 }
 
-/// A request for the user's consent, shown as a dialog with Cancel and one
-/// accepting button.
+/// Something the user has to agree to or do, shown as a dialog with Cancel
+/// and one accepting button.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Prompt {
     pub heading: String,
     pub body: String,
     /// Label of the accepting button.
     pub accept: String,
-    /// The control to set, and the value to set it to, if the user accepts.
-    pub id: u32,
-    pub value: i64,
+    /// What accepting does.
+    pub action: Action,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Action {
+    /// Set the control `id` to `value`.
+    Set { id: u32, value: i64 },
+    /// Copy this text to the clipboard. The dialog shows it below the body,
+    /// for a command the user has to run themselves.
+    Copy(String),
 }
 
 #[derive(Clone, PartialEq, Debug)]

@@ -69,6 +69,18 @@ fn attribute(device: &Path, file: &str) -> Option<String> {
     Some(fs::read_to_string(device.join(file)).ok()?.trim().to_string())
 }
 
+/// Returns whether the user lacks permission to open `device` for writing,
+/// which every transfer needs.
+///
+/// A device that has gone, or any other failure, is not a denial.
+pub fn denied(device: &Device) -> bool {
+    let node = format!("/dev/bus/usb/{:03}/{:03}", device.bus, device.number);
+    let opened = fs::OpenOptions::new().read(true).write(true).open(node);
+    opened.is_err_and(|error| {
+        error.kind() == std::io::ErrorKind::PermissionDenied
+    })
+}
+
 /// An open device.
 pub struct Handle {
     handle: rusb::DeviceHandle<rusb::Context>,

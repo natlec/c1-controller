@@ -8,7 +8,7 @@ use super::{Error, GRACE, POLL_PAUSE, trace};
 use crate::linux::usb::{self, Device};
 
 /// Intel Movidius.
-const VENDOR: u16 = 0x03e7;
+pub(super) const VENDOR: u16 = 0x03e7;
 /// DepthAI firmware loaded by a host. Some units also use this ID for the
 /// factory app, distinguished by `FACTORY_VERSION`.
 const PRODUCT_FIRMWARE: u16 = 0xf63b;
@@ -16,6 +16,14 @@ const PRODUCT_BOOTLOADER: u16 = 0xf63c;
 /// Firmware booted from flash, which on the C1 is the factory app.
 const PRODUCT_FLASH_BOOTED: u16 = 0xf63d;
 const PRODUCT_BOOT_ROM: u16 = 0x2485;
+/// Every product ID the camera enumerates with.
+#[cfg(test)]
+pub(super) const PRODUCTS: [u16; 4] = [
+    PRODUCT_FIRMWARE,
+    PRODUCT_BOOTLOADER,
+    PRODUCT_FLASH_BOOTED,
+    PRODUCT_BOOT_ROM,
+];
 /// `bcdDevice` of the factory app. Host-loaded firmware reports 3.20.
 const FACTORY_VERSION: u16 = 0x0200;
 

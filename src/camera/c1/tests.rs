@@ -62,7 +62,10 @@ fn unlock(camera: &mut C1Camera) {
                 && camera.status().is_none()
                 && camera.video_device().is_some()
         );
-        camera.set(prompt.id, prompt.value).unwrap();
+        let Action::Set { id, value } = prompt.action else {
+            panic!("this test needs access to the camera's USB device");
+        };
+        camera.set(id, value).unwrap();
     }
     assert!(camera.poll());
     assert!(camera.status().is_some() && camera.video_device().is_none());

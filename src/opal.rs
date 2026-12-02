@@ -35,6 +35,7 @@ mod pipeline;
 mod rpc;
 mod session;
 mod stage;
+pub mod udev;
 mod xlink;
 
 pub use hand_back::{

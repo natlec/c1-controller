@@ -10,7 +10,7 @@ use gtk::{gdk, gio, glib};
 
 use super::preview::{self, Event, Mode, Preview};
 use super::tray::{self, Tray};
-use crate::camera::{self, Camera, CameraInfo, Control, Group, Kind};
+use crate::camera::{self, Action, Camera, CameraInfo, Control, Group, Kind};
 use futures_channel::mpsc;
 use futures_util::StreamExt;
 
@@ -450,6 +450,17 @@ impl Ui {
         let Some(prompt) = prompt else { return };
         let dialog =
             adw::AlertDialog::new(Some(&prompt.heading), Some(&prompt.body));
+        if let Action::Copy(text) = &prompt.action {
+            let label = gtk::Label::builder()
+                .label(text)
+                .selectable(true)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .xalign(0.0)
+                .css_classes(["monospace", "caption"])
+                .build();
+            dialog.set_extra_child(Some(&label));
+        }
         dialog.add_responses(&[
             ("cancel", "_Cancel"),
             ("accept", &prompt.accept),
@@ -462,8 +473,13 @@ impl Ui {
         dialog.set_close_response("cancel");
         let weak = Rc::downgrade(self);
         dialog.connect_response(Some("accept"), move |_, _| {
-            if let Some(ui) = weak.upgrade() {
-                ui.apply(prompt.id, prompt.value);
+            let Some(ui) = weak.upgrade() else { return };
+            match &prompt.action {
+                Action::Set { id, value } => ui.apply(*id, *value),
+                Action::Copy(text) => {
+                    ui.window.clipboard().set_text(text);
+                    ui.toast("Command copied");
+                }
             }
         });
         dialog.present(Some(&self.window));
