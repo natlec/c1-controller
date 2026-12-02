@@ -1,0 +1,89 @@
+# Checks every push and pull request, builds the Flatpak, and publishes a
+# release when the version in Cargo.toml has no release yet.
+#
+# To release: raise `version` in Cargo.toml, add a matching <release> to the
+# metainfo file, and merge to main.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  APP_ID: io.github.natlec.c1-controller
+  BUNDLE: c1-controller.flatpak
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # The DevContainer image has every build dependency, so the checks run
+      # in the same environment as local development.
+      - name: Build the development image
+        run: docker build --tag c1-controller-dev .devcontainer
+      - name: Run make check
+        run: >
+          docker run --rm --volume "$PWD:/src" --workdir /src
+          c1-controller-dev make check
+
+  flatpak:
+    name: Flatpak
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v7
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          manifest-path: ${{ env.APP_ID }}.yml
+          bundle: ${{ env.BUNDLE }}
+          artifact-name: flatpak
+
+  release:
+    name: Release
+    needs: [check, flatpak]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Two pushes in quick succession must not both create the release.
+    concurrency: release
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read the version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          test -n "$version"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" > /dev/null 2>&1; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+          # The version shown in software centres comes from the metainfo
+          # file, so it has to list this release too.
+          grep -q "<release version=\"$version\"" "data/$APP_ID.metainfo.xml" || {
+            echo "::error::data/$APP_ID.metainfo.xml has no <release> for $version"
+            exit 1
+          }
+      - uses: actions/download-artifact@v8
+        if: steps.version.outputs.new == 'true'
+        with:
+          name: flatpak
+      - name: Publish the release
+        if: steps.version.outputs.new == 'true'
+        run: >
+          gh release create "${{ steps.version.outputs.tag }}" "$BUNDLE"
+          --target "$GITHUB_SHA" --generate-notes

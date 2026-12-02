@@ -50,7 +50,14 @@ sudo udevadm control --reload
 ### Install from Flatpak
 
 Releases for Controller are automatically built via GitHub Actions from main and are available for download as follows:
-**Insert Latest Flatpak Download Link**
+
+```sh
+# Download the latest release
+curl -LO https://github.com/natlec/c1-controller/releases/latest/download/c1-controller.flatpak
+
+# Install Controller
+flatpak install --user c1-controller.flatpak
+```
 
 ### Install from source
 
