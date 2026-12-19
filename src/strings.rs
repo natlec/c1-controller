@@ -60,8 +60,7 @@ pub mod preview {
     pub const OFF: &str = "Preview is off";
     pub const STARTING: &str = "Starting...";
     pub const NONE: &str = "No preview available";
-    pub const NO_FORMAT: &str =
-        "Camera has no compatible format available";
+    pub const NO_FORMAT: &str = "Camera has no compatible format available";
     pub const ENDED: &str = "Camera stopped sending video";
 
     pub fn unavailable(cause: impl Display) -> String {
@@ -192,7 +191,8 @@ pub mod notice {
     pub const SLOW_USB: &str = "Camera is on a USB 2 connection, which is too slow for smooth video. Try a USB 3 port or cable.";
     pub const KEEPS_RESTARTING: &str =
         "Camera keeps restarting. Unplug it and plug it back in.";
-    pub const NOT_RESTORED: &str = "Camera did not return to factory mode. Unplug it and plug it back in.";
+    pub const NOT_RESTORED: &str =
+        "Camera did not return to factory mode. Unplug it and plug it back in.";
 
     pub fn open_failed(cause: impl Display) -> String {
         format!("Unable to open the camera: {cause}")
