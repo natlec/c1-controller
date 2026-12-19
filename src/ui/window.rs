@@ -11,12 +11,39 @@ use gtk::{gdk, gio, glib};
 use super::preview::{self, Event, Mode, Preview};
 use super::tray::{self, Tray};
 use crate::camera::{self, Action, Camera, CameraInfo, Control, Group, Kind};
+use crate::strings;
 use futures_channel::mpsc;
 use futures_util::StreamExt;
 
 pub const APP_ID: &str = "io.github.natlec.c1-controller";
 
-const CSS: &str = ".preview { background-color: black; color: white; }";
+/// `.autohide` widgets float on top of the window's content. While the
+/// window is collapsed to the preview they fade out unless the pointer or the
+/// keyboard focus is inside it.
+///
+/// The window buttons keep their padding in both states, so that gaining a
+/// background when collapsed does not move them.
+const CSS: &str = "
+.preview { background-color: black; color: white; }
+.floating-controls {
+  padding: 3px;
+  border-radius: 99px;
+  transition: opacity 200ms ease-out, background-color 200ms ease-out;
+}
+.autohide { transition: opacity 200ms ease-out; }
+.collapsed .autohide { opacity: 0; }
+.collapsed:hover .autohide,
+.collapsed:focus-within .autohide { opacity: 1; }
+";
+
+/// The window's default width, and the preview height that shows 16:9 video
+/// at that width without bars.
+const DEFAULT_WIDTH: i32 = 400;
+const PREVIEW_HEIGHT: i32 = DEFAULT_WIDTH * 9 / 16;
+/// The smallest height the window can have while its settings are shown.
+const MIN_HEIGHT: i32 = 420;
+/// How long collapsing or expanding the window takes, in milliseconds.
+const TRANSITION_MS: u32 = 250;
 
 enum Widget {
     Toggle(adw::SwitchRow),
@@ -36,8 +63,25 @@ struct Ui {
     toasts: adw::ToastOverlay,
     pages: gtk::Stack,
     camera_list: gtk::DropDown,
+    /// The window's content, with the window buttons floating on top.
+    root: gtk::Overlay,
+    toolbar: adw::ToolbarView,
+    /// The preview with the collapse button floating on top.
+    preview_overlay: gtk::Overlay,
     preview_area: gtk::Stack,
     picture: gtk::Picture,
+    /// Collapses the window to the preview, or expands it again.
+    collapse_button: gtk::Button,
+    /// Close, maximize and minimize. They float at the window's top right
+    /// corner, over the header bar or, collapsed, over the preview, so they
+    /// stay where they are when the header bar goes.
+    window_controls: gtk::WindowControls,
+    /// Whether the window shows only the preview.
+    collapsed: Cell<bool>,
+    /// The window's height before it was collapsed.
+    expanded_height: Cell<i32>,
+    /// The animation of the window's height, while collapsing or expanding.
+    transition: RefCell<Option<adw::TimedAnimation>>,
     message: gtk::Label,
     page: adw::PreferencesPage,
     mode_row: adw::ComboRow,
@@ -136,23 +180,57 @@ impl Ui {
     fn new(app: &adw::Application) -> Rc<Self> {
         let camera_list = gtk::DropDown::from_strings(&[]);
         camera_list.set_visible(false);
-        camera_list.set_tooltip_text(Some("Camera"));
+        camera_list
+            .set_tooltip_text(Some(strings::window::CAMERA_LIST_TOOLTIP));
 
         let menu = gio::Menu::new();
-        menu.append(Some("_Reset to Defaults"), Some("win.reset"));
-        menu.append(Some("Re_scan Cameras"), Some("win.rescan"));
-        menu.append(Some("_About C1 Controller"), Some("win.about"));
-        menu.append(Some("_Quit"), Some("app.quit"));
+        menu.append(Some(strings::window::MENU_RESET), Some("win.reset"));
+        menu.append(Some(strings::window::MENU_RESCAN), Some("win.rescan"));
+        menu.append(Some(strings::window::MENU_ABOUT), Some("win.about"));
+        menu.append(Some(strings::window::MENU_QUIT), Some("app.quit"));
         let menu_button = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
             .menu_model(&menu)
             .primary(true)
-            .tooltip_text("Main Menu")
+            .tooltip_text(strings::window::MENU_TOOLTIP)
             .build();
 
-        let header = adw::HeaderBar::new();
+        // The window buttons are not the header bar's own: see
+        // `Ui::window_controls`. A spacer of the same width keeps the header
+        // bar's other widgets clear of them.
+        let window_controls = gtk::WindowControls::builder()
+            .side(gtk::PackType::End)
+            .valign(gtk::Align::Center)
+            .css_classes(["floating-controls", "autohide"])
+            .build();
+        let controls_area = gtk::Box::builder()
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::Start)
+            .margin_end(3)
+            .build();
+        controls_area.append(&window_controls);
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        // A desktop can put every window button on the other side.
+        for widget in [&controls_area, &spacer] {
+            window_controls
+                .bind_property("empty", widget, "visible")
+                .invert_boolean()
+                .sync_create()
+                .build();
+        }
+
+        let header =
+            adw::HeaderBar::builder().show_end_title_buttons(false).build();
         header.pack_start(&camera_list);
+        header.pack_end(&spacer);
         header.pack_end(&menu_button);
+        let widths = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+        widths.add_widget(&spacer);
+        widths.add_widget(&controls_area);
+        // As tall as the header bar, so the buttons are centred in it.
+        let heights = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
+        heights.add_widget(&header);
+        heights.add_widget(&controls_area);
 
         let picture = gtk::Picture::builder().can_shrink(true).build();
         let message = gtk::Label::builder()
@@ -162,24 +240,42 @@ impl Ui {
             .margin_end(24)
             .build();
         let preview_area = gtk::Stack::builder()
-            .height_request(248)
+            .height_request(PREVIEW_HEIGHT)
             .css_classes(["preview"])
             .build();
         preview_area.add_named(&message, Some("message"));
         preview_area.add_named(&picture, Some("picture"));
 
+        let collapse_button = gtk::Button::builder()
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::End)
+            .margin_end(12)
+            .margin_bottom(12)
+            .css_classes(["osd", "circular", "autohide"])
+            .visible(false)
+            .build();
+        // The handle makes the preview a place to drag the window by, which
+        // is the only one left once the header bar is hidden. Right-clicking
+        // it opens the desktop's window menu.
+        let handle = gtk::WindowHandle::builder().child(&preview_area).build();
+        let preview_overlay = gtk::Overlay::builder()
+            .child(&handle)
+            .css_classes(["preview-overlay"])
+            .build();
+        preview_overlay.add_overlay(&collapse_button);
+
         let mode_row = adw::ComboRow::builder()
-            .title("Resolution")
-            .subtitle(
-                "For this preview only. Other apps set their own resolution.",
-            )
+            .title(strings::preview::RESOLUTION)
+            .subtitle(strings::preview::RESOLUTION_SUBTITLE)
             .build();
         let preview_row = adw::SwitchRow::builder()
-            .title("Preview")
-            .subtitle("Other apps can't use the camera while this is on.")
+            .title(strings::preview::SWITCH)
+            .subtitle(strings::preview::SWITCH_SUBTITLE)
             .active(true)
             .build();
-        let video = adw::PreferencesGroup::builder().title("Video").build();
+        let video = adw::PreferencesGroup::builder()
+            .title(strings::preview::GROUP)
+            .build();
         video.add(&mode_row);
         video.add(&preview_row);
         let page = adw::PreferencesPage::new();
@@ -187,21 +283,19 @@ impl Ui {
         page.add(&video);
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content.append(&preview_area);
+        content.append(&preview_overlay);
         content.append(&page);
 
         let retry = gtk::Button::builder()
-            .label("Try Again")
+            .label(strings::window::NO_CAMERA_RETRY)
             .action_name("win.rescan")
             .halign(gtk::Align::Center)
             .css_classes(["pill", "suggested-action"])
             .build();
         let empty = adw::StatusPage::builder()
             .icon_name("camera-web-symbolic")
-            .title("No Camera Found")
-            .description(
-                "Connect your Opal C1. It can take a few seconds to appear.",
-            )
+            .title(strings::window::NO_CAMERA_TITLE)
+            .description(strings::window::NO_CAMERA_DESCRIPTION)
             .child(&retry)
             .build();
 
@@ -215,15 +309,18 @@ impl Ui {
         toolbar.add_top_bar(&header);
         toolbar.set_content(Some(&toasts));
 
+        let root = gtk::Overlay::builder().child(&toolbar).build();
+        root.add_overlay(&controls_area);
+
         let window = adw::ApplicationWindow::builder()
             .application(app)
-            .title("C1 Controller")
-            .default_width(440)
+            .title(strings::APP_NAME)
+            .default_width(DEFAULT_WIDTH)
             .default_height(840)
             .width_request(340)
-            .height_request(420)
+            .height_request(MIN_HEIGHT)
             .hide_on_close(true)
-            .content(&toolbar)
+            .content(&root)
             .build();
 
         Rc::new(Self {
@@ -231,8 +328,16 @@ impl Ui {
             toasts,
             pages,
             camera_list,
+            root,
+            toolbar,
+            preview_overlay,
             preview_area,
             picture,
+            collapse_button,
+            window_controls,
+            collapsed: Cell::new(false),
+            expanded_height: Cell::new(0),
+            transition: RefCell::default(),
             message,
             page,
             mode_row,
@@ -295,6 +400,9 @@ impl Ui {
         ui.preview_row.connect_active_notify(move |_| run());
         let run = with(ui, |ui| ui.visibility_changed());
         ui.window.connect_visible_notify(move |_| run());
+        let run = with(ui, |ui| ui.set_collapsed(!ui.collapsed.get()));
+        ui.collapse_button.connect_clicked(move |_| run());
+        ui.sync_preview_controls();
 
         // Rescan when a video device node is created or removed.
         let monitor = gio::File::for_path("/dev")
@@ -366,11 +474,9 @@ impl Ui {
             return;
         }
         if let Some(app) = self.window.application() {
-            let note = gio::Notification::new("C1 Controller is still running");
-            note.set_body(Some(
-                "The camera stays as you set it. Open the app again to see its window, \
-                 or choose Quit from its menu to hand the camera back.",
-            ));
+            let note =
+                gio::Notification::new(strings::notice::BACKGROUND_TITLE);
+            note.set_body(Some(strings::notice::BACKGROUND_BODY));
             app.send_notification(Some("background"), &note);
         }
     }
@@ -462,7 +568,7 @@ impl Ui {
             dialog.set_extra_child(Some(&label));
         }
         dialog.add_responses(&[
-            ("cancel", "_Cancel"),
+            ("cancel", strings::prompt::CANCEL),
             ("accept", &prompt.accept),
         ]);
         dialog.set_response_appearance(
@@ -478,7 +584,7 @@ impl Ui {
                 Action::Set { id, value } => ui.apply(*id, *value),
                 Action::Copy(text) => {
                     ui.window.clipboard().set_text(text);
-                    ui.toast("Command copied");
+                    ui.toast(strings::notice::COMMAND_COPIED);
                 }
             }
         });
@@ -514,12 +620,12 @@ impl Ui {
         let camera = match opened {
             Some(Ok(camera)) => camera,
             Some(Err(err)) => {
-                self.toast(&format!("Couldn't open the camera: {err}"));
-                self.pages.set_visible_child_name("empty");
+                self.toast(&strings::notice::open_failed(err));
+                self.show_no_camera();
                 return;
             }
             None => {
-                self.pages.set_visible_child_name("empty");
+                self.show_no_camera();
                 return;
             }
         };
@@ -564,9 +670,7 @@ impl Ui {
         match result {
             Some(Ok(controls)) => controls,
             Some(Err(err)) => {
-                self.toast(&format!(
-                    "Couldn't read the camera's controls: {err}"
-                ));
+                self.toast(&strings::notice::controls_unreadable(err));
                 Vec::new()
             }
             None => Vec::new(),
@@ -709,7 +813,7 @@ impl Ui {
             }
             Kind::Action => {
                 let button = gtk::Button::builder()
-                    .label("Run")
+                    .label(strings::control::RUN)
                     .valign(gtk::Align::Center)
                     .build();
                 button.connect_clicked(move |_| apply(1));
@@ -758,7 +862,7 @@ impl Ui {
                 .filter(|c| c.group == *group)
                 .all(|c| !c.enabled);
             widget.set_description(
-                locked.then_some("The camera doesn't allow changes here."),
+                locked.then_some(strings::control::GROUP_LOCKED),
             );
         }
         drop(syncing);
@@ -774,7 +878,7 @@ impl Ui {
             .as_mut()
             .map(|camera| camera.set(id, value));
         if let Some(Err(err)) = result {
-            self.toast(&format!("The camera rejected that change: {err}"));
+            self.toast(&strings::notice::change_rejected(err));
         }
         self.ask();
         self.schedule_refresh();
@@ -843,6 +947,135 @@ impl Ui {
         self.message.set_label(text);
         self.preview_area.set_visible_child_name("message");
         self.picture.set_paintable(gdk::Paintable::NONE);
+        self.sync_preview_controls();
+    }
+
+    /// Shows the "No Camera Found" page. The preview is not part of it, so a
+    /// collapsed window is expanded first.
+    fn show_no_camera(self: &Rc<Self>) {
+        self.set_collapsed(false);
+        self.pages.set_visible_child_name("empty");
+    }
+
+    /// Collapses the window to just the preview, or expands it again, with
+    /// an animation.
+    ///
+    /// Only the height changes. The collapsed window is as tall as the
+    /// preview was, and expanding restores the height it had before.
+    fn set_collapsed(self: &Rc<Self>, collapsed: bool) {
+        if self.collapsed.replace(collapsed) == collapsed {
+            return;
+        }
+        // Finish a transition that is still running, so that this one
+        // starts from a settled window.
+        let running = self.transition.take();
+        if let Some(running) = running {
+            running.skip();
+        }
+
+        let window = &self.window;
+        let from = window.height();
+        let to = if collapsed {
+            self.expanded_height.set(from);
+            self.preview_overlay.height()
+        } else {
+            self.expanded_height.get()
+        };
+        // The header bar slides away or back while the height changes.
+        self.toolbar.set_reveal_top_bars(!collapsed);
+        if collapsed {
+            window.set_height_request(-1);
+        } else {
+            // The settings come back first and are uncovered as the window
+            // grows. Collapsing hides them last, in `settle`.
+            self.page.set_visible(true);
+            self.preview_overlay.set_vexpand(false);
+            self.picture.set_content_fit(gtk::ContentFit::Contain);
+            self.root.remove_css_class("collapsed");
+            self.window_controls.remove_css_class("osd");
+        }
+        self.sync_preview_controls();
+
+        // A maximized or fullscreen window keeps the size the desktop gave
+        // it.
+        if window.is_maximized() || window.is_fullscreen() {
+            return self.settle(collapsed, None);
+        }
+        let width = window.width();
+        let resize = adw::CallbackAnimationTarget::new({
+            let window = window.clone();
+            move |height| window.set_default_size(width, height.round() as i32)
+        });
+        let animation = adw::TimedAnimation::builder()
+            .widget(window)
+            .value_from(f64::from(from))
+            .value_to(f64::from(to))
+            .duration(TRANSITION_MS)
+            .easing(adw::Easing::EaseOutCubic)
+            .target(&resize)
+            .build();
+        let weak = Rc::downgrade(self);
+        animation.connect_done(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.transition.take();
+                ui.settle(collapsed, Some((width, to)));
+            }
+        });
+        self.transition.replace(Some(animation.clone()));
+        animation.play();
+    }
+
+    /// Puts the window in its final layout once a transition has ended.
+    /// `size` is the size the transition was heading for, if it changed the
+    /// window's size.
+    fn settle(self: &Rc<Self>, collapsed: bool, size: Option<(i32, i32)>) {
+        let window = &self.window;
+        if collapsed {
+            self.page.set_visible(false);
+            // The preview is now all there is, so it takes whatever size
+            // the window is given and the video is cropped to fill it.
+            self.preview_overlay.set_vexpand(true);
+            self.picture.set_content_fit(gtk::ContentFit::Cover);
+            self.root.add_css_class("collapsed");
+            self.window_controls.add_css_class("osd");
+        } else {
+            window.set_height_request(MIN_HEIGHT);
+        }
+        let Some((width, height)) = size else { return };
+        window.set_default_size(width, height);
+        if !collapsed {
+            return;
+        }
+        // The window cannot shrink to the preview until the header bar has
+        // finished sliding away, which can be a moment after the height
+        // animation ends. Ask once more when it has.
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(
+            Duration::from_millis(TRANSITION_MS.into()),
+            move || {
+                let Some(ui) = weak.upgrade() else { return };
+                if ui.collapsed.get() && ui.transition.borrow().is_none() {
+                    ui.window.set_default_size(width, height);
+                }
+            },
+        );
+    }
+
+    /// Updates the widgets that float on the preview to match its state.
+    fn sync_preview_controls(&self) {
+        let collapsed = self.collapsed.get();
+        let showing = self.preview_area.visible_child_name().as_deref()
+            == Some("picture");
+        // Collapsing is offered once there is video. Expanding always is,
+        // or a collapsed window that lost its video could not be restored.
+        self.collapse_button.set_visible(collapsed || showing);
+        let (icon, tooltip) = if collapsed {
+            ("go-down-symbolic", strings::preview::EXPAND_TOOLTIP)
+        } else {
+            ("go-up-symbolic", strings::preview::COLLAPSE_TOOLTIP)
+        };
+        self.collapse_button.set_icon_name(icon);
+        self.collapse_button.set_tooltip_text(Some(tooltip));
     }
 
     fn restart_preview(self: &Rc<Self>) {
@@ -852,7 +1085,7 @@ impl Ui {
         }
 
         if !self.preview_row.is_active() {
-            return self.show_message("Preview is off");
+            return self.show_message(strings::preview::OFF);
         }
         let (path, status) = match self.camera.borrow().as_ref() {
             Some(camera) => (
@@ -863,18 +1096,16 @@ impl Ui {
         };
         let Some(path) = path else {
             return self.show_message(
-                status.as_deref().unwrap_or("This camera has no preview"),
+                status.as_deref().unwrap_or(strings::preview::NONE),
             );
         };
         let mode =
             self.modes.borrow().get(self.mode_row.selected() as usize).copied();
         let Some(mode) = mode else {
-            return self.show_message(
-                "The camera offers no video format this app can show",
-            );
+            return self.show_message(strings::preview::NO_FORMAT);
         };
 
-        self.show_message("Starting…");
+        self.show_message(strings::preview::STARTING);
         let weak = Rc::downgrade(self);
         let preview = Preview::start(&path, mode, move |event| {
             let Some(ui) = weak.upgrade() else { return };
@@ -882,6 +1113,7 @@ impl Ui {
                 Event::Showing(paintable) => {
                     ui.picture.set_paintable(Some(&paintable));
                     ui.preview_area.set_visible_child_name("picture");
+                    ui.sync_preview_controls();
                 }
                 Event::Stopped(reason) => ui.show_message(&reason),
             }
@@ -891,10 +1123,10 @@ impl Ui {
 
     fn about(&self) {
         adw::AboutDialog::builder()
-            .application_name("C1 Controller")
+            .application_name(strings::APP_NAME)
             .application_icon(APP_ID)
             .version(env!("CARGO_PKG_VERSION"))
-            .comments("Controls for the Opal C1 webcam.")
+            .comments(strings::APP_SUMMARY)
             .license_type(gtk::License::MitX11)
             .build()
             .present(Some(&self.window));

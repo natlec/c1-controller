@@ -15,6 +15,7 @@ use gtk::gdk::prelude::PaintableExt;
 use gtk::{gdk, glib};
 
 use crate::linux::v4l2::{self, Pod};
+use crate::strings::preview as text;
 
 /// PipeWire lists a camera a moment after its video device appears. The
 /// preview looks for it this often, this many times, before giving up.
@@ -31,10 +32,10 @@ pub struct Mode {
 impl Mode {
     pub fn label(&self) -> String {
         let format = match self.fourcc {
-            v4l2::PIX_FMT_MJPEG => "MJPEG".to_string(),
+            v4l2::PIX_FMT_MJPEG => text::FORMAT_MJPEG.to_string(),
             other => String::from_utf8_lossy(&other.to_le_bytes()).into_owned(),
         };
-        format!("{} × {} · {}", self.width, self.height, format)
+        text::mode(self.width, self.height, &format)
     }
 }
 
@@ -89,13 +90,13 @@ pub enum Event {
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
-    #[error("GStreamer could not start: {0}")]
+    #[error("{}", text::no_gstreamer(.0))]
     Init(#[from] glib::Error),
-    #[error("PipeWire does not list this camera")]
+    #[error("{}", text::NOT_LISTED)]
     NotListed,
-    #[error("a GStreamer plugin is missing: {0}")]
+    #[error("{}", text::missing_plugin(.0))]
     Element(#[from] glib::BoolError),
-    #[error("the pipeline did not start")]
+    #[error("{}", text::NOT_STARTED)]
     State(#[from] gst::StateChangeError),
 }
 
@@ -159,7 +160,7 @@ impl Shared {
     /// frame arrives.
     fn settle(&self, started: Result<(), Error>) {
         if let Err(error) = started {
-            self.emit(Event::Stopped(format!("Preview unavailable: {error}")));
+            self.emit(Event::Stopped(text::unavailable(error)));
         }
     }
 }
@@ -277,11 +278,9 @@ fn source(path: &Path) -> Result<gst::Element, Error> {
 fn failure(message: &gst::Message) -> Option<String> {
     match message.view() {
         gst::MessageView::Error(error) => {
-            Some(format!("Preview stopped: {}", error.error().message()))
+            Some(text::stopped(error.error().message()))
         }
-        gst::MessageView::Eos(_) => {
-            Some("The camera stopped sending video.".into())
-        }
+        gst::MessageView::Eos(_) => Some(text::ENDED.into()),
         _ => None,
     }
 }

@@ -714,7 +714,7 @@ fn a_failed_unlock_is_reported_handed_back_and_can_be_tried_again() {
     );
     // The error is reported before the camera has returned to its factory app.
     camera.poll();
-    assert_eq!(camera.status().as_deref(), Some(RETURNING));
+    assert_eq!(camera.status().as_deref(), Some(status::RETURNING));
     assert!(!value(&mut camera, UNLOCK).enabled);
 
     wait(&mut camera, 40, |camera| {
@@ -921,7 +921,7 @@ fn a_camera_that_restarts_itself_is_started_again() {
     }
     let error = error.unwrap();
     eprintln!("+{:.2} s: third restart: {error}", at());
-    assert!(error.contains("stopped answering"), "{error}");
+    assert!(error.contains(strings::cause::STOPPED_ANSWERING), "{error}");
     // Reboots without a stream running can put the factory app into its restart
     // loop, which the application then has to repair. That takes over a minute.
     let deadline = Instant::now() + Duration::from_secs(150);

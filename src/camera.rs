@@ -10,6 +10,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::linux::v4l2;
+use crate::opal;
+use crate::strings;
 
 mod c1;
 mod demo;
@@ -30,12 +32,12 @@ pub enum Group {
 impl Group {
     pub fn title(self) -> &'static str {
         match self {
-            Group::Firmware => "Firmware",
-            Group::Focus => "Focus",
-            Group::Exposure => "Exposure",
-            Group::WhiteBalance => "White Balance",
-            Group::Image => "Image",
-            Group::Other => "Other",
+            Group::Firmware => strings::control::GROUP_FIRMWARE,
+            Group::Focus => strings::control::GROUP_FOCUS,
+            Group::Exposure => strings::control::GROUP_EXPOSURE,
+            Group::WhiteBalance => strings::control::GROUP_WHITE_BALANCE,
+            Group::Image => strings::control::GROUP_IMAGE,
+            Group::Other => strings::control::GROUP_OTHER,
         }
     }
 }
@@ -134,12 +136,12 @@ impl Control {
 /// Why a [`Camera`] could not be opened, read or changed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("the value is out of range")]
+    #[error("{}", strings::cause::OUT_OF_RANGE)]
     OutOfRange,
-    #[error("the control cannot be changed at the moment")]
+    #[error("{}", strings::cause::DISABLED)]
     Disabled,
     /// The camera has no video device at the moment, or has gone.
-    #[error("the camera is not available")]
+    #[error("{}", strings::cause::UNAVAILABLE)]
     Unavailable,
     #[error(transparent)]
     Io(#[from] io::Error),
@@ -233,21 +235,24 @@ impl CameraInfo {
 pub fn discover() -> Vec<CameraInfo> {
     if std::env::var_os("C1_CONTROL_DEMO").is_some() {
         return vec![CameraInfo {
-            name: demo::NAME.into(),
+            name: strings::camera::DEMO.into(),
             source: Source::Demo,
         }];
     }
     // The C1 is detected by its USB IDs, so it is listed even in boot stages
     // that have no video device. Its entry replaces the generic UVC entry for
     // the same camera.
-    let opal = c1::present();
+    let found_opal = c1::present();
     let mut found = Vec::new();
-    if opal {
-        found.push(CameraInfo { name: c1::NAME.into(), source: Source::Opal });
+    if found_opal {
+        found.push(CameraInfo {
+            name: strings::camera::OPAL_C1.into(),
+            source: Source::Opal,
+        });
     }
     let webcams = v4l2::capture_devices()
         .into_iter()
-        .filter(|(name, _)| !(opal && name.contains(c1::NAME)));
+        .filter(|(name, _)| !(found_opal && name.contains(opal::VIDEO_NAME)));
     found.extend(
         webcams
             .map(|(name, path)| CameraInfo { name, source: Source::Uvc(path) }),

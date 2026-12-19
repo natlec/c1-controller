@@ -7,8 +7,7 @@
 use std::path::Path;
 
 use super::{Camera, Control, Error, Group};
-
-pub const NAME: &str = "Demo Camera";
+use crate::strings::control as text;
 
 pub struct DemoCamera {
     controls: Vec<Control>,
@@ -25,40 +24,47 @@ impl DemoCamera {
             Control::range(id, name, group, (min, max, 1), value)
         };
         let modes = vec![
-            (1, "Manual Mode".into()),
-            (3, "Aperture Priority Mode".into()),
+            (1, text::EXPOSURE_MANUAL.into()),
+            (3, text::EXPOSURE_APERTURE_PRIORITY.into()),
         ];
         let controls = vec![
-            Control::toggle(AUTO_FOCUS, "Autofocus", Group::Focus, true),
-            range(FOCUS_DISTANCE, "Focus Distance", Group::Focus, 0, 255, 120)
-                .enabled_if(false),
+            Control::toggle(AUTO_FOCUS, text::AUTOFOCUS, Group::Focus, true),
+            range(
+                FOCUS_DISTANCE,
+                text::FOCUS_DISTANCE,
+                Group::Focus,
+                0,
+                255,
+                120,
+            )
+            .enabled_if(false),
             Control::choice(
                 EXPOSURE_MODE,
-                "Exposure Mode",
+                text::EXPOSURE_MODE,
                 Group::Exposure,
                 modes,
                 3,
             ),
             range(
                 EXPOSURE_TIME,
-                "Exposure Time",
+                text::EXPOSURE_TIME,
                 Group::Exposure,
                 10,
                 330,
                 200,
             )
             .enabled_if(false),
-            range(5, "Gain", Group::Exposure, 100, 1600, 100),
+            range(5, text::GAIN, Group::Exposure, 100, 1600, 100),
             Control::toggle(
                 6,
-                "Automatic White Balance",
+                text::AUTOMATIC_WHITE_BALANCE,
                 Group::WhiteBalance,
                 true,
             ),
-            range(7, "Brightness", Group::Image, 0, 255, 128),
-            range(8, "Contrast", Group::Image, 0, 100, 50),
-            range(9, "Saturation", Group::Image, 0, 100, 50),
-            range(10, "Sharpness", Group::Image, 0, 4, 1),
+            range(7, text::BRIGHTNESS, Group::Image, 0, 255, 128),
+            range(8, text::CONTRAST, Group::Image, 0, 100, 50),
+            range(9, text::SATURATION, Group::Image, 0, 100, 50),
+            range(10, text::SHARPNESS, Group::Image, 0, 4, 1),
         ];
         Self { controls }
     }

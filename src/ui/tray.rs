@@ -34,7 +34,7 @@ impl ksni::Tray for Icon {
     }
 
     fn title(&self) -> String {
-        "C1 Controller".into()
+        crate::strings::APP_NAME.into()
     }
 
     fn category(&self) -> ksni::Category {
@@ -53,14 +53,14 @@ impl ksni::Tray for Icon {
         use ksni::menu::StandardItem;
         vec![
             StandardItem {
-                label: "Show or Hide Window".into(),
+                label: crate::strings::tray::TOGGLE_WINDOW.into(),
                 activate: Box::new(|icon: &mut Self| icon.send(Event::Toggle)),
                 ..Default::default()
             }
             .into(),
             ksni::MenuItem::Separator,
             StandardItem {
-                label: "Quit".into(),
+                label: crate::strings::tray::QUIT.into(),
                 activate: Box::new(|icon: &mut Self| icon.send(Event::Quit)),
                 ..Default::default()
             }

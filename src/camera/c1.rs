@@ -31,8 +31,7 @@ use crate::linux::usb::Device;
 use crate::linux::v4l2;
 use crate::opal::{self, NotRestored, Reboots, Session, image};
 use crate::settings::{SIZES, Settings, WHITE_BALANCE_MAX, WHITE_BALANCE_MIN};
-
-pub const NAME: &str = "Opal C1";
+use crate::strings::{self, status};
 
 // Control IDs for the controls this backend adds. V4L2 control IDs, which
 // the UVC controls keep, start at 0x00980000.
@@ -46,12 +45,6 @@ const WHITE_BALANCE: u32 = 5;
 const DOWNLOAD_AND_UNLOCK: u32 = 6;
 const RESOLUTION: u32 = 7;
 
-// Status lines shown in place of the preview while the camera is busy.
-const STARTING: &str = "Starting the camera…";
-const DOWNLOADING: &str = "Downloading the camera firmware…";
-const RETURNING: &str = "Returning the camera to its factory mode…";
-
-const SLOW_LINK: &str = "The camera is on a USB 2 connection, which is too slow for smooth video. Try a USB 3 port or cable.";
 /// Link speed of USB 3.0, in Mbit/s.
 const USB3: u32 = 5000;
 
@@ -175,7 +168,7 @@ impl C1Camera {
     /// Marks the camera busy and tells the worker to unlock it.
     fn unlock(&mut self, download: bool) -> Result<(), Error> {
         self.close_video();
-        lock(&self.shared).state = State::Busy(STARTING);
+        lock(&self.shared).state = State::Busy(status::STARTING);
         self.send(Command::Unlock { settings: self.settings, download })
     }
 
@@ -205,7 +198,7 @@ impl C1Camera {
         let mut controls = vec![
             Control::toggle(
                 UNLOCK,
-                "Unlock Focus and White Balance",
+                strings::control::UNLOCK,
                 Group::Firmware,
                 self.seen != State::Factory,
             )
@@ -218,15 +211,14 @@ impl C1Camera {
         let s = &self.settings;
         let defaults = Settings::default();
         let size_label = |(width, height): (u16, u16)| {
-            let suffix = if height == 2160 { " (4K)" } else { "" };
-            (i64::from(height), format!("{width} × {height}{suffix}"))
+            (i64::from(height), strings::control::output_size(width, height))
         };
         let white_balance_range =
             (WHITE_BALANCE_MIN.into(), WHITE_BALANCE_MAX.into(), 100);
         controls.extend([
             Control::choice(
                 RESOLUTION,
-                "Output Resolution",
+                strings::control::OUTPUT_RESOLUTION,
                 Group::Firmware,
                 SIZES.map(size_label).to_vec(),
                 s.resolution.into(),
@@ -234,14 +226,14 @@ impl C1Camera {
             .with_default(defaults.resolution),
             Control::toggle(
                 AUTO_FOCUS,
-                "Autofocus",
+                strings::control::AUTOFOCUS,
                 Group::Focus,
                 s.auto_focus,
             )
             .with_default(defaults.auto_focus),
             Control::range(
                 LENS_POSITION,
-                "Focus Distance",
+                strings::control::FOCUS_DISTANCE,
                 Group::Focus,
                 (0, 255, 1),
                 s.lens_position.into(),
@@ -250,14 +242,14 @@ impl C1Camera {
             .enabled_if(!s.auto_focus),
             Control::toggle(
                 AUTO_WHITE_BALANCE,
-                "Automatic White Balance",
+                strings::control::AUTOMATIC_WHITE_BALANCE,
                 Group::WhiteBalance,
                 s.auto_white_balance,
             )
             .with_default(defaults.auto_white_balance),
             Control::range(
                 WHITE_BALANCE,
-                "Colour Temperature",
+                strings::control::COLOUR_TEMPERATURE,
                 Group::WhiteBalance,
                 white_balance_range,
                 s.white_balance.into(),
@@ -361,7 +353,7 @@ impl Camera for C1Camera {
                     return Ok(());
                 }
                 self.close_video();
-                lock(&self.shared).state = State::Busy(STARTING);
+                lock(&self.shared).state = State::Busy(status::STARTING);
                 self.send(Command::Restart(self.settings))
             }
             _ => match &mut self.uvc {
@@ -435,27 +427,18 @@ impl Drop for C1Camera {
 fn download_prompt(path: &Path) -> Prompt {
     let directory = path.parent().unwrap_or(path).display();
     Prompt {
-        heading: "Download Camera Firmware?".into(),
-        body: format!(
-            "Focus and white balance need different firmware, which the camera runs from memory \
-             until it is locked again or unplugged. Nothing on the camera is overwritten.\n\n\
-             The firmware is an 8 MB download from its maker, Luxonis ({}). It is checked \
-             before use and kept in {directory}.",
-            firmware::ARCHIVE_HOST
-        ),
-        accept: "_Download".into(),
+        heading: strings::prompt::DOWNLOAD_HEADING.into(),
+        body: strings::prompt::download_body(firmware::ARCHIVE_HOST, directory),
+        accept: strings::prompt::DOWNLOAD_ACCEPT.into(),
         action: Action::Set { id: DOWNLOAD_AND_UNLOCK, value: 1 },
     }
 }
 
 fn access_prompt() -> Prompt {
     Prompt {
-        heading: "Set Up Camera Access".into(),
-        body: "Focus and white balance are unlocked over the camera's USB connection, which \
-               Linux keeps closed to applications until a rule allows it. This is needed once.\n\n\
-               Run this command in a terminal, then switch the unlock on again:"
-            .into(),
-        accept: "_Copy Command".into(),
+        heading: strings::prompt::ACCESS_HEADING.into(),
+        body: strings::prompt::ACCESS_BODY.into(),
+        accept: strings::prompt::ACCESS_ACCEPT.into(),
         action: Action::Copy(opal::udev::install_command()),
     }
 }
@@ -480,23 +463,23 @@ fn report(shared: &Mutex<Shared>, message: String) {
 /// Why the camera could not be unlocked, or did not stay unlocked.
 #[derive(Debug, thiserror::Error)]
 enum UnlockError {
-    #[error("there is no home directory to keep the firmware in")]
+    #[error("{}", strings::cause::NO_DATA_DIRECTORY)]
     NoDataDirectory,
-    #[error("the firmware download failed")]
+    #[error("{}", strings::cause::DOWNLOAD_FAILED)]
     Download(#[source] firmware::Error),
-    #[error("the firmware file {} cannot be used", path.display())]
+    #[error("{}", strings::cause::firmware_unusable(.path))]
     File {
         path: PathBuf,
         #[source]
         source: firmware::Error,
     },
-    #[error("no permission to use its USB channel")]
+    #[error("{}", strings::cause::NO_USB_PERMISSION)]
     Permission,
-    #[error("loading the firmware failed")]
+    #[error("{}", strings::cause::LOAD_FAILED)]
     Load(#[source] opal::Error),
     #[error(transparent)]
     Start(opal::Error),
-    #[error("it stopped answering")]
+    #[error("{}", strings::cause::STOPPED_ANSWERING)]
     Lost(#[source] opal::Error),
 }
 
@@ -537,12 +520,12 @@ fn work(
             opal::leave_firmware(&mut reboots);
             return;
         }
-        lock(shared).state = State::Busy(RETURNING);
+        lock(shared).state = State::Busy(status::RETURNING);
         // Report a failure now. Restoring the factory app takes another 17
         // seconds or more.
         if let Err(error) = &ended {
             let error = chain(error);
-            report(shared, format!("Couldn't unlock the camera: {error}"));
+            report(shared, strings::notice::unlock_failed(error));
         }
         if !restore(shared, cancel, &mut reboots) {
             return;
@@ -563,7 +546,7 @@ fn run(
 ) -> Result<Ended, UnlockError> {
     let mut revivals = 0;
     loop {
-        lock(shared).state = State::Busy(STARTING);
+        lock(shared).state = State::Busy(status::STARTING);
         let began = Instant::now();
         let image = firmware_image(shared, download, cancel, settings.size())?;
         match unlocked(commands, shared, reboots, settings, &image)? {
@@ -610,23 +593,19 @@ fn restore(
         if let Ok(image) =
             firmware_image(shared, false, cancel, Settings::default().size())
         {
-            lock(shared).state = State::Busy(RETURNING);
+            lock(shared).state = State::Busy(status::RETURNING);
             restored = opal::repair(reboots, &image);
         }
     }
     if closing() {
         return false;
     }
-    const REPLUG: &str = "Unplug it and plug it back in.";
     match restored {
         Ok(_) => {}
         Err(NotRestored::Restarting) => {
-            report(shared, format!("The camera keeps restarting. {REPLUG}"))
+            report(shared, strings::notice::KEEPS_RESTARTING.into())
         }
-        Err(_) => report(
-            shared,
-            format!("The camera didn't return to its factory mode. {REPLUG}"),
-        ),
+        Err(_) => report(shared, strings::notice::NOT_RESTORED.into()),
     }
     lock(shared).state = State::Factory;
     true
@@ -647,9 +626,9 @@ fn firmware_image(
     let path = firmware::path().ok_or(UnlockError::NoDataDirectory)?;
     let mut loaded = firmware::load(&path);
     if download && matches!(loaded, Err(Missing | WrongBuild)) {
-        lock(shared).state = State::Busy(DOWNLOADING);
+        lock(shared).state = State::Busy(status::DOWNLOADING);
         firmware::download(&path, cancel).map_err(UnlockError::Download)?;
-        lock(shared).state = State::Busy(STARTING);
+        lock(shared).state = State::Busy(status::STARTING);
         loaded = firmware::load(&path);
     }
     let mut firmware =
@@ -670,7 +649,7 @@ fn unlocked(
     let (device, mut session) = start(reboots, image, &settings)?;
     lock(shared).state = State::Unlocked;
     if device.speed < USB3 {
-        report(shared, SLOW_LINK.into());
+        report(shared, strings::notice::SLOW_USB.into());
     }
     let ended = service(commands, &mut session);
     match &ended {

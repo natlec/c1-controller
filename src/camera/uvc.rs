@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::{Camera, Control, Error, Group, Kind};
 use crate::linux::v4l2::{self, Pod};
+use crate::strings::control as text;
 
 /// `V4L2_CID_EXPOSURE_AUTO`, its value for automatic exposure, and
 /// `V4L2_CID_GAIN`.
@@ -122,24 +123,24 @@ impl Camera for UvcCamera {
 /// the driver's name.
 fn describe(id: u32, driver_name: &[u8]) -> (Group, String) {
     let (group, name) = match id {
-        0x009a_090c => (Group::Focus, "Autofocus"),
-        0x009a_090a => (Group::Focus, "Focus Distance"),
-        0x009a_091c => (Group::Focus, "Focus Once"),
-        0x009a_0901 => (Group::Exposure, "Exposure Mode"),
-        0x009a_0902 => (Group::Exposure, "Exposure Time"),
-        0x009a_0903 => (Group::Exposure, "Lower Frame Rate in Low Light"),
-        0x0098_0912 => (Group::Exposure, "Automatic Gain"),
-        0x0098_0913 => (Group::Exposure, "Gain"),
-        0x0098_091c => (Group::Exposure, "Backlight Compensation"),
-        0x0098_0918 => (Group::Exposure, "Anti-Flicker"),
-        0x0098_090c => (Group::WhiteBalance, "Automatic White Balance"),
-        0x0098_091a => (Group::WhiteBalance, "Colour Temperature"),
-        0x0098_0900 => (Group::Image, "Brightness"),
-        0x0098_0901 => (Group::Image, "Contrast"),
-        0x0098_0902 => (Group::Image, "Saturation"),
-        0x0098_0903 => (Group::Image, "Hue"),
-        0x0098_091b => (Group::Image, "Sharpness"),
-        0x0098_0910 => (Group::Image, "Gamma"),
+        0x009a_090c => (Group::Focus, text::AUTOFOCUS),
+        0x009a_090a => (Group::Focus, text::FOCUS_DISTANCE),
+        0x009a_091c => (Group::Focus, text::FOCUS_ONCE),
+        0x009a_0901 => (Group::Exposure, text::EXPOSURE_MODE),
+        0x009a_0902 => (Group::Exposure, text::EXPOSURE_TIME),
+        0x009a_0903 => (Group::Exposure, text::LOW_LIGHT_FRAME_RATE),
+        0x0098_0912 => (Group::Exposure, text::AUTOMATIC_GAIN),
+        0x0098_0913 => (Group::Exposure, text::GAIN),
+        0x0098_091c => (Group::Exposure, text::BACKLIGHT_COMPENSATION),
+        0x0098_0918 => (Group::Exposure, text::ANTI_FLICKER),
+        0x0098_090c => (Group::WhiteBalance, text::AUTOMATIC_WHITE_BALANCE),
+        0x0098_091a => (Group::WhiteBalance, text::COLOUR_TEMPERATURE),
+        0x0098_0900 => (Group::Image, text::BRIGHTNESS),
+        0x0098_0901 => (Group::Image, text::CONTRAST),
+        0x0098_0902 => (Group::Image, text::SATURATION),
+        0x0098_0903 => (Group::Image, text::HUE),
+        0x0098_091b => (Group::Image, text::SHARPNESS),
+        0x0098_0910 => (Group::Image, text::GAMMA),
         _ => return (Group::Other, v4l2::text(driver_name)),
     };
     (group, name.to_string())

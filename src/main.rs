@@ -4,6 +4,7 @@ mod firmware;
 mod linux;
 mod opal;
 mod settings;
+mod strings;
 mod ui;
 
 use adw::prelude::*;
