@@ -4,7 +4,7 @@
 //! against, which is also the build Opal's own software loaded. It is
 //! distributed by Luxonis inside a `.tar.xz` archive.
 //!
-//! The archive and the firmware inside it are each checked against a SHA-256
+//! The archive and the firmware inside it are each checked against a SHA-512
 //! fixed in this file. Neither the network nor the server is trusted with what
 //! gets loaded into the camera.
 
@@ -14,28 +14,28 @@ use std::path::{Path, PathBuf};
 
 use gtk::gio;
 use gtk::gio::prelude::*;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha512};
 use soup::prelude::*;
 
 /// The firmware's file name, both inside the archive and on disk.
 pub const NAME: &str = "depthai-device-openvino-2021.4-26f3d76548489ac14bc1c8ea9ef5ffc842e8adf7.cmd";
 const SIZE: u64 = 25_205_008;
-const SHA256: &str =
-    "a31f3b0f4284ba6352e83f6abae26539098553db5cab9a62294fa37935281f7c";
+const SHA512: &str = "11698fcf0692e7b34cb85c2c17e8412e6f59c2252ce92ffef880fe32f1585b32\
+     ab27656edba338628355672d795c0f5921e6eb933240dd7ae3505cd46a5a28cc";
 
 pub const ARCHIVE_HOST: &str = "artifacts.luxonis.com";
 const ARCHIVE_URL: &str = "https://artifacts.luxonis.com/artifactory/luxonis-myriad-snapshot-local/depthai-device-side/\
     26f3d76548489ac14bc1c8ea9ef5ffc842e8adf7/depthai-device-fwp-26f3d76548489ac14bc1c8ea9ef5ffc842e8adf7.tar.xz";
 const ARCHIVE_SIZE: usize = 8_367_992;
-const ARCHIVE_SHA256: &str =
-    "1c036d6a0434a200b09cca7bbfca2139479e0c9270392ecff12b335e04dae847";
+const ARCHIVE_SHA512: &str = "e408ab3f2e568bbc259ef2ef5123e8065c8ba3c79c36a66f11f80c59b459bbef\
+     23a6ccc92ca8ee0c7b82b881518cc82063136080c5d69654f4a30f4a94439675";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("the file is missing")]
     Missing,
     /// A file, archive or archive member did not have the expected size or
-    /// SHA-256.
+    /// SHA-512.
     #[error("not the firmware build this application supports")]
     WrongBuild,
     #[error("the request failed: {0}")]
@@ -77,7 +77,7 @@ pub fn load(path: &Path) -> Result<Vec<u8>, Error> {
     }
     let mut firmware = Vec::with_capacity(SIZE as usize);
     file.take(SIZE).read_to_end(&mut firmware)?;
-    verify(&firmware, SHA256)?;
+    verify(&firmware, SHA512)?;
     Ok(firmware)
 }
 
@@ -90,12 +90,12 @@ pub fn download(path: &Path, cancel: &gio::Cancellable) -> Result<(), Error> {
     let archive = fetch(cancel)?;
     // Verify the archive before unpacking it, so the decompressor and tar
     // reader only ever see the known archive.
-    verify(&archive, ARCHIVE_SHA256)?;
+    verify(&archive, ARCHIVE_SHA512)?;
     let mut unpacked = Vec::new();
     lzma_rs::xz_decompress(&mut archive.as_slice(), &mut unpacked)
         .map_err(|_| Error::WrongBuild)?;
     let firmware = member(&unpacked, NAME).ok_or(Error::WrongBuild)?;
-    verify(firmware, SHA256)?;
+    verify(firmware, SHA512)?;
 
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory)?;
@@ -162,12 +162,12 @@ fn member<'a>(tar: &'a [u8], name: &str) -> Option<&'a [u8]> {
     }
 }
 
-fn verify(data: &[u8], sha256: &str) -> Result<(), Error> {
-    if digest(data) == sha256 { Ok(()) } else { Err(Error::WrongBuild) }
+fn verify(data: &[u8], sha512: &str) -> Result<(), Error> {
+    if digest(data) == sha512 { Ok(()) } else { Err(Error::WrongBuild) }
 }
 
 fn digest(data: &[u8]) -> String {
-    Sha256::digest(data).iter().map(|byte| format!("{byte:02x}")).collect()
+    Sha512::digest(data).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -175,16 +175,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn digest_is_lowercase_hex_sha256() {
+    fn digest_is_lowercase_hex_sha512() {
         assert_eq!(
             digest(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+             2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
         );
     }
 
     #[test]
     fn other_files_are_refused() {
-        let error = verify(b"not firmware", SHA256).unwrap_err();
+        let error = verify(b"not firmware", SHA512).unwrap_err();
         assert!(matches!(error, Error::WrongBuild), "{error:?}");
         // A file of the wrong size is rejected without being read.
         let error = load(Path::new("/proc/self/exe")).unwrap_err();

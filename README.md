@@ -33,7 +33,7 @@ By default, Controller runs in the background when closed, and supports [AppIndi
 
 ## Installation
 
-For some functionality, the Opal C1 requires loading the [DepthAI firmware](https://artifacts.luxonis.com/repositories/luxonis-myriad-snapshot-local) into the camera's RAM (similar to what Opal's original Composer software did). This can be enabled when first starting Controller via the optional download prompt. The download is verified by comparing the SHA256 hashes against the hashes embedded within Controller, and the firmware is cached locally at `~/.local/share/c1-controller/` for all future sessions.
+For some functionality, the Opal C1 requires loading the [DepthAI firmware](https://artifacts.luxonis.com/repositories/luxonis-myriad-snapshot-local) into the camera's RAM (similar to what Opal's original Composer software did). This can be enabled when first starting Controller via the optional download prompt. The download is verified by comparing the SHA-512 hashes against the hashes embedded within Controller, and the firmware is cached locally at `~/.local/share/c1-controller/` for all future sessions.
 
 **Before continuing with the install and plugging-in the Opal C1 camera:** Controller requires a custom `udev` rule to access the camera's USB device node when uploading the DepthAI firmware to the Opal C1 memory bus:
 

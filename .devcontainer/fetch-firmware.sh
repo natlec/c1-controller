@@ -1,17 +1,17 @@
 #!/bin/sh
 # Installs the DepthAI firmware for the Opal C1 where the application looks
 # for it. Downloads Luxonis's archive (8 MB) unless the file is already present
-# with the expected SHA-256, and keeps the download only if it matches.
+# with the expected SHA-512, and keeps the download only if it matches.
 set -eu
 
 commit=26f3d76548489ac14bc1c8ea9ef5ffc842e8adf7
 name="depthai-device-openvino-2021.4-$commit.cmd"
-sha256=a31f3b0f4284ba6352e83f6abae26539098553db5cab9a62294fa37935281f7c
+sha512=11698fcf0692e7b34cb85c2c17e8412e6f59c2252ce92ffef880fe32f1585b32ab27656edba338628355672d795c0f5921e6eb933240dd7ae3505cd46a5a28cc
 url="https://artifacts.luxonis.com/artifactory/luxonis-myriad-snapshot-local/depthai-device-side/$commit/depthai-device-fwp-$commit.tar.xz"
 directory="${XDG_DATA_HOME:-$HOME/.local/share}/c1-controller"
 
 matches() {
-    echo "$sha256  $1" | sha256sum --check --status -
+    echo "$sha512  $1" | sha512sum --check --status -
 }
 
 if [ -f "$directory/$name" ] && matches "$directory/$name"; then
