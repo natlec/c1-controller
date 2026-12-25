@@ -56,6 +56,11 @@ pub mod preview {
     pub const COLLAPSE_TOOLTIP: &str = "Show only preview";
     pub const EXPAND_TOOLTIP: &str = "Show settings";
 
+    /// Tooltips of the button that mirrors the preview. Other applications
+    /// still receive the picture unmirrored, which the first one says.
+    pub const MIRROR_TOOLTIP: &str = "Mirror preview";
+    pub const UNMIRROR_TOOLTIP: &str = "Unmirror preview";
+
     // Shown in place of the video.
     pub const OFF: &str = "Preview is off";
     pub const STARTING: &str = "Starting...";

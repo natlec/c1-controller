@@ -26,6 +26,7 @@ pub const APP_ID: &str = "io.github.natlec.c1-controller";
 /// background when collapsed does not move them.
 const CSS: &str = "
 .preview { background-color: black; color: white; }
+.mirrored { transform: scaleX(-1); }
 .floating-controls {
   padding: 3px;
   border-radius: 99px;
@@ -88,6 +89,9 @@ struct Ui {
     picture: gtk::Picture,
     /// Collapses the window to the preview, or expands it again.
     collapse_button: gtk::Button,
+    /// Mirrors the preview left to right. Only the picture drawn here is
+    /// flipped; the camera's output is not.
+    mirror_button: gtk::ToggleButton,
     /// Close, maximize and minimize. They float at the window's top right
     /// corner, over the header bar or, collapsed, over the preview, so they
     /// stay where they are when the header bar goes.
@@ -274,6 +278,15 @@ impl Ui {
             .css_classes(["osd", "circular", "autohide"])
             .visible(false)
             .build();
+        let mirror_button = gtk::ToggleButton::builder()
+            .icon_name("object-flip-horizontal-symbolic")
+            .halign(gtk::Align::Start)
+            .valign(gtk::Align::End)
+            .margin_start(12)
+            .margin_bottom(12)
+            .css_classes(["osd", "circular", "autohide"])
+            .visible(false)
+            .build();
         // The handle makes the preview a place to drag the window by, which
         // is the only one left once the header bar is hidden. Right-clicking
         // it opens the desktop's window menu.
@@ -283,6 +296,7 @@ impl Ui {
             .css_classes(["preview-overlay"])
             .build();
         preview_overlay.add_overlay(&collapse_button);
+        preview_overlay.add_overlay(&mirror_button);
 
         let mode_row = adw::ComboRow::builder()
             .title(strings::preview::RESOLUTION)
@@ -354,6 +368,7 @@ impl Ui {
             preview_area,
             picture,
             collapse_button,
+            mirror_button,
             window_controls,
             collapsed: Cell::new(false),
             expanded_height: Cell::new(0),
@@ -435,6 +450,15 @@ impl Ui {
         ui.window.connect_is_active_notify(move |_| run());
         let run = with(ui, |ui| ui.set_collapsed(!ui.collapsed.get()));
         ui.collapse_button.connect_clicked(move |_| run());
+        let run = with(ui, |ui| {
+            if ui.mirror_button.is_active() {
+                ui.picture.add_css_class("mirrored");
+            } else {
+                ui.picture.remove_css_class("mirrored");
+            }
+            ui.sync_preview_controls();
+        });
+        ui.mirror_button.connect_toggled(move |_| run());
         ui.sync_preview_controls();
 
         // Rescan when a video device node is created or removed.
@@ -1122,6 +1146,14 @@ impl Ui {
         };
         self.collapse_button.set_icon_name(icon);
         self.collapse_button.set_tooltip_text(Some(tooltip));
+
+        self.mirror_button.set_visible(showing);
+        let tooltip = if self.mirror_button.is_active() {
+            strings::preview::UNMIRROR_TOOLTIP
+        } else {
+            strings::preview::MIRROR_TOOLTIP
+        };
+        self.mirror_button.set_tooltip_text(Some(tooltip));
     }
 
     /// Returns how the preview reaches PipeWire. In a sandbox this asks the
