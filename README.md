@@ -1,6 +1,6 @@
 <br>
 <p align="center">
-    <img alt="Controller Logo" src="/data/io.github.natlec.c1-controller.svg" width="96">
+    <img alt="Controller Logo" src="/data/io.github.natlec.c1-controller.svg" width="64">
 </p>
 <br>
 <p align="center">
