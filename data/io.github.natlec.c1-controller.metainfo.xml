@@ -52,11 +52,11 @@
   <screenshots>
     <screenshot type="default">
       <caption>Focus and white balance controls below the live preview</caption>
-      <image>https://raw.githubusercontent.com/natlec/c1-controller/v1.0.0/static/screenshot.png</image>
+      <image>https://raw.githubusercontent.com/natlec/c1-controller/v1.1.0/static/screenshot.png</image>
     </screenshot>
   </screenshots>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.0.0" date="2026-12-25"/>
+    <release version="1.1.0" date="2026-12-25"/>
   </releases>
 </component>

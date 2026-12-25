@@ -33,7 +33,7 @@ fmt: ## Format source code
 .PHONY: clean
 clean: ## Remove build output
 	cargo clean
-	rm -rf $(BUILD_DIR) .flatpak-builder
+	rm -rf $(BUILD_DIR) .flatpak-builder cargo-sources.json
 
 # Cargo.toml, Cargo.lock and the metainfo file all carry the version. CI
 # builds with --locked and the release job reads the metainfo file, so they
@@ -101,8 +101,31 @@ udev: ## Install udev rule that gives access to the Opal C1 (asks for sudo)
 flatpak-setup: ## Add Flathub as remote for this user
 	flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 
+# flatpak-builder has no network access while it builds, so every crate in
+# Cargo.lock is listed in cargo-sources.json for it to fetch beforehand. The
+# file is written by Flathub's generator, pinned here to one commit and
+# checked against a SHA-512. It needs python3 with aiohttp and tomlkit, which
+# the DevContainer has.
+GENERATOR_COMMIT := 41c20aa10819cdb2a4f3ca171758a96d1955c018
+GENERATOR_SHA512 := eba9d89ab76f7bc2627daa01a80d2bb08391be4f50fc77f3a9f5d5a61fc8f6392fce392530e6358d6f4a7cc9b4e120781a3a57836cd26cf60e4e07f058b03357
+GENERATOR_URL    := https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/$(GENERATOR_COMMIT)/cargo/flatpak-cargo-generator.py
+GENERATOR        := target/tools/flatpak-cargo-generator-$(GENERATOR_COMMIT).py
+
+$(GENERATOR):
+	mkdir -p $(dir $@)
+	curl -fsSL --max-time 60 -o $@.part $(GENERATOR_URL)
+	@echo "$(GENERATOR_SHA512)  $@.part" | sha512sum --check --status - || { echo "The downloaded generator is not the pinned one; not using it."; exit 1; }
+	mv $@.part $@
+
+# Rewritten whenever Cargo.lock changes.
+cargo-sources.json: Cargo.lock $(GENERATOR)
+	python3 -I $(GENERATOR) Cargo.lock -o $@
+
+.PHONY: cargo-sources
+cargo-sources: cargo-sources.json ## List crates for the Flatpak build (host or DevContainer)
+
 .PHONY: flatpak
-flatpak: flatpak-setup ## Build Flatpak and install for this user
+flatpak: flatpak-setup cargo-sources.json ## Build Flatpak and install for this user
 	flatpak-builder --user --install --force-clean --install-deps-from=flathub $(BUILD_DIR) $(MANIFEST)
 
 .PHONY: flatpak-run

@@ -61,8 +61,8 @@ flatpak install --user c1-controller.flatpak
 To build and install the Flatpak from source:
 
 ```sh
-# Install Flatpak builder
-sudo dnf install flatpak-builder
+# Install Flatpak builder and dependencies
+sudo dnf install flatpak-builder python3-aiohttp python3-tomlkit
 
 # Within the root directory > Build and install Controller
 make flatpak

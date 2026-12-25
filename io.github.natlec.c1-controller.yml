@@ -23,18 +23,19 @@ finish-args:
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
   env:
+    # Where cargo-sources.json puts the crates and the cargo configuration
+    # that points at them.
     CARGO_HOME: /run/build/c1-control/cargo
+    CARGO_NET_OFFLINE: 'true'
 
 modules:
   - name: c1-control
     buildsystem: simple
-    build-options:
-      # cargo downloads the crates pinned in Cargo.lock. Acceptable for a
-      # local build. Flathub would require them to be vendored.
-      build-args:
-        - --share=network
+    # The build has no network access. The crates pinned in Cargo.lock come
+    # from cargo-sources.json, which `make cargo-sources` writes.
     build-commands:
-      - cargo build --release --locked
+      - cargo --offline fetch --manifest-path Cargo.toml
+      - cargo build --offline --release --locked
       - install -Dm755 target/release/c1-controller /app/bin/c1-controller
       - install -Dm644 data/io.github.natlec.c1-controller.desktop -t /app/share/applications
       - install -Dm644 data/io.github.natlec.c1-controller.metainfo.xml -t /app/share/metainfo
@@ -47,3 +48,4 @@ modules:
           - target
           - build-dir
           - .flatpak-builder
+      - cargo-sources.json
