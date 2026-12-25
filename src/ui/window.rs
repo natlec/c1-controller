@@ -126,6 +126,8 @@ struct Ui {
     quitting: Cell<bool>,
     /// Whether the "still running" notification has been shown.
     told: Cell<bool>,
+    /// True while one of the camera's own dialogs is open.
+    prompting: Cell<bool>,
 }
 
 pub fn build(app: &adw::Application) {
@@ -375,6 +377,7 @@ impl Ui {
             tray: RefCell::default(),
             quitting: Cell::new(false),
             told: Cell::new(false),
+            prompting: Cell::new(false),
         })
     }
 
@@ -428,6 +431,8 @@ impl Ui {
         ui.preview_row.connect_active_notify(move |_| run());
         let run = with(ui, |ui| ui.visibility_changed());
         ui.window.connect_visible_notify(move |_| run());
+        let run = with(ui, |ui| ui.ask_for_camera_access_if_due());
+        ui.window.connect_is_active_notify(move |_| run());
         let run = with(ui, |ui| ui.set_collapsed(!ui.collapsed.get()));
         ui.collapse_button.connect_clicked(move |_| run());
         ui.sync_preview_controls();
@@ -619,6 +624,14 @@ impl Ui {
                 }
             }
         });
+        self.prompting.set(true);
+        let weak = Rc::downgrade(self);
+        dialog.connect_closed(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.prompting.set(false);
+                ui.ask_for_camera_access_if_due();
+            }
+        });
         dialog.present(Some(&self.window));
     }
 
@@ -665,9 +678,11 @@ impl Ui {
         self.camera.replace(Some(camera));
         self.load_modes();
         self.rebuild_controls();
-        self.restart_preview();
         self.pages.set_visible_child_name("camera");
+        // Before the preview starts: the preview may ask for camera access,
+        // and the desktop's dialog for that waits its turn behind this one.
         self.ask();
+        self.restart_preview();
     }
 
     /// Fills the preview resolution list from the camera's video device.
@@ -1128,7 +1143,11 @@ impl Ui {
             return Some(access);
         }
         self.show_message(strings::preview::WAITING_FOR_ACCESS);
-        if !waiting {
+        // The desktop only shows its permission dialog for the focused
+        // application, and refuses the request otherwise. It also should not
+        // open over one of the camera's own dialogs. In either case the
+        // request is made later, by `ask_for_camera_access_if_due`.
+        if !waiting && self.window.is_active() && !self.prompting.get() {
             self.access.replace(AccessState::Asking);
             let weak = Rc::downgrade(self);
             glib::spawn_future_local(async move {
@@ -1144,6 +1163,19 @@ impl Ui {
             });
         }
         None
+    }
+
+    /// Starts the preview if it has been waiting for a moment when the
+    /// camera portal can be asked (see [`Ui::camera_access`]).
+    fn ask_for_camera_access_if_due(self: &Rc<Self>) {
+        let unasked = matches!(*self.access.borrow(), AccessState::Unasked);
+        if unasked
+            && preview::sandboxed()
+            && self.window.is_active()
+            && !self.prompting.get()
+        {
+            self.restart_preview();
+        }
     }
 
     fn restart_preview(self: &Rc<Self>) {
