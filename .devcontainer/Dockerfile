@@ -9,4 +9,5 @@ RUN dnf -y install --setopt=install_weak_deps=False \
         gstreamer1-plugin-gtk4 \
         pipewire-libs pipewire-gstreamer pipewire-utils \
         openssl3-libs \
+        python3 python3-aiohttp python3-tomlkit \
     && dnf clean all
