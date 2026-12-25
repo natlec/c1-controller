@@ -11,8 +11,7 @@
     <a href="#introduction">Introduction</a>&nbsp;&nbsp;/&nbsp;&nbsp;
     <a href="#installation">Installation</a>&nbsp;&nbsp;/&nbsp;&nbsp;
     <a href="#development">Development</a>&nbsp;&nbsp;/&nbsp;&nbsp;
-    <a href="#credits">Credits</a>&nbsp;&nbsp;/&nbsp;&nbsp;
-    <a href="#license">License</a>
+    <a href="#credits">Credits</a>
   </b>
 </p>
 <br>
@@ -108,15 +107,11 @@ Run `make` to list all the available commands.
 
 ## Credits
 
+Controller is released under the [MIT License](LICENSE). Notices for derived work are available under [NOTICE](NOTICE).
+
 The Opal C1 USB protocol was uncovered by Ryan Kirkman in
 [c1-tune](https://github.com/ryankirkman/c1-tune-omarchy) (MIT licence).
 The encoders follow the same implementation and are tested against the same
 reference bytes.
 
 This project is not affiliated with Opal Camera or Luxonis.
-
-## License
-
-Controller is released under the [MIT License](LICENSE). Notices for the work it derives from are in [NOTICE](NOTICE).
-
-The DepthAI firmware is not part of this repository or covered by its license. It is downloaded from Luxonis and remains under their terms.
