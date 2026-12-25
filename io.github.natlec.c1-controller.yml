@@ -16,8 +16,6 @@ finish-args:
   # The status icon. In the sandbox it registers under the connection's
   # unique name, so no --own-name is needed.
   - --talk-name=org.kde.StatusNotifierWatcher
-  # The preview takes the camera's video from PipeWire.
-  - --filesystem=xdg-run/pipewire-0
   # /dev/video* and the camera's node under /dev/bus/usb. Flatpak has no
   # narrower device permission that allows setting camera controls.
   - --device=all

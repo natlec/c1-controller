@@ -8,7 +8,8 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 
-use super::preview::{self, Event, Mode, Preview};
+use super::portal;
+use super::preview::{self, Access, Event, Mode, Preview};
 use super::tray::{self, Tray};
 use crate::camera::{self, Action, Camera, CameraInfo, Control, Group, Kind};
 use crate::strings;
@@ -58,6 +59,16 @@ struct Row {
     widget: Widget,
 }
 
+/// Whether the preview may reach PipeWire yet.
+enum AccessState {
+    Unasked,
+    /// The camera portal has been asked and has not answered.
+    Asking,
+    Ready(Rc<Access>),
+    /// The portal refused or failed. The text says which.
+    Refused(String),
+}
+
 struct Ui {
     window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
@@ -95,6 +106,8 @@ struct Ui {
     groups: RefCell<Vec<(Group, adw::PreferencesGroup)>>,
     rows: RefCell<Vec<Row>>,
     preview: RefCell<Option<Preview>>,
+    /// How the preview reaches PipeWire, once that is settled.
+    access: RefCell<AccessState>,
     /// True while widgets are being updated from the camera's state, so their
     /// change handlers do not send the values back. Set through
     /// [`Ui::sync_guard`].
@@ -349,6 +362,7 @@ impl Ui {
             groups: RefCell::default(),
             rows: RefCell::default(),
             preview: RefCell::default(),
+            access: RefCell::new(AccessState::Unasked),
             syncing: Cell::new(false),
             refresh_timer: RefCell::default(),
             rescan_timer: RefCell::default(),
@@ -396,7 +410,16 @@ impl Ui {
             }
         });
         ui.mode_row.connect_selected_notify(move |_| run());
-        let run = with(ui, |ui| ui.restart_preview());
+        let run = with(ui, |ui| {
+            // Switching the preview on is also how to ask again after
+            // camera access was refused.
+            let refused =
+                matches!(*ui.access.borrow(), AccessState::Refused(_));
+            if refused {
+                ui.access.replace(AccessState::Unasked);
+            }
+            ui.restart_preview()
+        });
         ui.preview_row.connect_active_notify(move |_| run());
         let run = with(ui, |ui| ui.visibility_changed());
         ui.window.connect_visible_notify(move |_| run());
@@ -1081,6 +1104,43 @@ impl Ui {
         self.collapse_button.set_tooltip_text(Some(tooltip));
     }
 
+    /// Returns how the preview reaches PipeWire. In a sandbox this asks the
+    /// camera portal the first time; until it has answered, and if it
+    /// refuses, the preview area says so and `None` is returned.
+    fn camera_access(self: &Rc<Self>) -> Option<Rc<Access>> {
+        let waiting = match &*self.access.borrow() {
+            AccessState::Ready(access) => return Some(access.clone()),
+            AccessState::Refused(reason) => {
+                self.show_message(reason);
+                return None;
+            }
+            AccessState::Asking => true,
+            AccessState::Unasked => false,
+        };
+        if !waiting && !preview::sandboxed() {
+            let access = Rc::new(Access::Direct);
+            self.access.replace(AccessState::Ready(access.clone()));
+            return Some(access);
+        }
+        self.show_message(strings::preview::WAITING_FOR_ACCESS);
+        if !waiting {
+            self.access.replace(AccessState::Asking);
+            let weak = Rc::downgrade(self);
+            glib::spawn_future_local(async move {
+                let answer = portal::open_camera_remote().await;
+                let Some(ui) = weak.upgrade() else { return };
+                ui.access.replace(match answer {
+                    Ok(connection) => {
+                        AccessState::Ready(Rc::new(Access::Portal(connection)))
+                    }
+                    Err(error) => AccessState::Refused(error.to_string()),
+                });
+                ui.restart_preview();
+            });
+        }
+        None
+    }
+
     fn restart_preview(self: &Rc<Self>) {
         self.preview.take();
         if !self.window.is_visible() {
@@ -1108,9 +1168,10 @@ impl Ui {
             return self.show_message(strings::preview::NO_FORMAT);
         };
 
+        let Some(access) = self.camera_access() else { return };
         self.show_message(strings::preview::STARTING);
         let weak = Rc::downgrade(self);
-        let preview = Preview::start(&path, mode, move |event| {
+        let preview = Preview::start(access, &path, mode, move |event| {
             let Some(ui) = weak.upgrade() else { return };
             match event {
                 Event::Showing(paintable) => {

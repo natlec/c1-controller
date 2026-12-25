@@ -80,7 +80,18 @@ pub mod preview {
     /// The name of the compressed video format in that list.
     pub const FORMAT_MJPEG: &str = "MJPEG";
 
+    /// Shown while the desktop asks the user whether the application may
+    /// use cameras.
+    pub const WAITING_FOR_ACCESS: &str = "Waiting for camera permission...";
+    pub const ACCESS_DENIED: &str = "Camera access was not allowed";
+
+    pub fn no_portal(cause: impl Display) -> String {
+        format!("Unable to ask for camera access: {cause}")
+    }
+
     // Why a preview could not start. Passed to `unavailable`.
+    pub const NO_PROVIDER: &str =
+        "the GStreamer PipeWire plugin is missing or too old";
     pub const NOT_LISTED: &str = "PipeWire cannot list this camera";
     pub const NOT_STARTED: &str = "the pipeline did not start";
 

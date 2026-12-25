@@ -3,9 +3,13 @@
 //!
 //! PipeWire owns the video device, so the preview shares the camera with
 //! other PipeWire clients and never holds the device open itself.
+//!
+//! In a Flatpak sandbox PipeWire is reached through the camera portal (see
+//! [`super::portal`]), which hands over a connection that only shows
+//! cameras. Elsewhere the session's PipeWire socket is used directly.
 
 use std::cell::{Cell, RefCell};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -21,6 +25,30 @@ use crate::strings::preview as text;
 /// preview looks for it this often, this many times, before giving up.
 const SEARCH_INTERVAL: Duration = Duration::from_millis(250);
 const SEARCH_ATTEMPTS: u32 = 20;
+
+/// Returns whether the application runs in a Flatpak sandbox.
+pub fn sandboxed() -> bool {
+    Path::new("/.flatpak-info").exists()
+}
+
+/// How the preview reaches PipeWire.
+pub enum Access {
+    /// Through the session's PipeWire socket.
+    Direct,
+    /// Through a connection handed over by the camera portal. GStreamer
+    /// duplicates the descriptor for each use, so it stays open here for as
+    /// long as previews may be started.
+    Portal(OwnedFd),
+}
+
+impl Access {
+    fn descriptor(&self) -> Option<RawFd> {
+        match self {
+            Access::Direct => None,
+            Access::Portal(connection) => Some(connection.as_raw_fd()),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Mode {
@@ -94,6 +122,8 @@ enum Error {
     Init(#[from] glib::Error),
     #[error("{}", text::NOT_LISTED)]
     NotListed,
+    #[error("{}", text::NO_PROVIDER)]
+    NoProvider,
     #[error("{}", text::missing_plugin(.0))]
     Element(#[from] glib::BoolError),
     #[error("{}", text::NOT_STARTED)]
@@ -104,6 +134,7 @@ enum Error {
 pub struct Preview(Rc<Shared>);
 
 struct Shared {
+    access: Rc<Access>,
     on_event: RefCell<Box<dyn FnMut(Event)>>,
     running: RefCell<Option<Running>>,
     /// The timer that looks for the camera in PipeWire, while it runs.
@@ -125,11 +156,13 @@ impl Preview {
     /// Starts showing the video device at `path` in `mode`. Must be called
     /// on the UI thread, where `on_event` is also called.
     pub fn start(
+        access: Rc<Access>,
         path: &Path,
         mode: Mode,
         on_event: impl FnMut(Event) + 'static,
     ) -> Self {
         let shared = Rc::new(Shared {
+            access,
             on_event: RefCell::new(Box::new(on_event)),
             running: RefCell::default(),
             search: RefCell::default(),
@@ -191,7 +224,7 @@ fn search(shared: &Rc<Shared>, path: PathBuf, mode: Mode) {
 /// `mode`, a JPEG decoder if the mode needs one, and the GTK sink.
 fn run(shared: &Rc<Shared>, path: &Path, mode: Mode) -> Result<(), Error> {
     gst::init()?;
-    let source = source(path)?;
+    let source = source(&shared.access, path)?;
     let (media, format) = match mode.fourcc {
         v4l2::PIX_FMT_MJPEG => ("image/jpeg", None),
         v4l2::PIX_FMT_YUYV => ("video/x-raw", Some("YUY2")),
@@ -251,13 +284,23 @@ fn run(shared: &Rc<Shared>, path: &Path, mode: Mode) -> Result<(), Error> {
 }
 
 /// Returns a PipeWire source element for the video device at `path`.
-fn source(path: &Path) -> Result<gst::Element, Error> {
-    let monitor = gst::DeviceMonitor::new();
-    monitor.add_filter(Some("Video/Source"), None);
-    monitor.start()?;
-    let devices = monitor.devices();
-    monitor.stop();
-    devices
+fn source(access: &Access, path: &Path) -> Result<gst::Element, Error> {
+    let provider =
+        gst::DeviceProviderFactory::by_name("pipewiredeviceprovider")
+            .ok_or(Error::NoProvider)?;
+    let descriptor = access.descriptor();
+    if let Some(descriptor) = descriptor {
+        // Checked first: setting a property that does not exist panics.
+        if provider.find_property("fd").is_none() {
+            return Err(Error::NoProvider);
+        }
+        provider.set_property("fd", descriptor);
+    }
+    provider.start()?;
+    let devices = provider.devices();
+    provider.stop();
+
+    let element = devices
         .iter()
         .filter(|device| {
             let node = device.properties().and_then(|properties| {
@@ -265,13 +308,13 @@ fn source(path: &Path) -> Result<gst::Element, Error> {
             });
             node.as_deref().map(Path::new) == Some(path)
         })
-        .filter_map(|device| device.create_element(None).ok())
-        // The monitor can also list the device through GStreamer's own
-        // V4L2 plugin.
-        .find(|element| {
-            element.factory().is_some_and(|f| f.name() == "pipewiresrc")
-        })
-        .ok_or(Error::NotListed)
+        .find_map(|device| device.create_element(None).ok())
+        .ok_or(Error::NotListed)?;
+    // The element has to use the same connection the device was found on.
+    if let Some(descriptor) = descriptor {
+        element.set_property("fd", descriptor);
+    }
+    Ok(element)
 }
 
 /// Returns what to tell the user if `message` ends the stream.
@@ -294,5 +337,67 @@ fn stop(shared: &Weak<Shared>, reason: String) {
     shared.emit(Event::Stopped(reason));
     if let Some(running) = running {
         glib::idle_add_local_once(move || drop(running));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use super::*;
+
+    /// Streams the camera twice over a PipeWire connection that is passed
+    /// in, as the camera portal's is, with the session's socket hidden.
+    /// Needs a connected camera and PipeWire:
+    ///
+    /// ```text
+    /// PIPEWIRE_REMOTE=/nonexistent cargo test -- --ignored --nocapture \\
+    ///     passed_in_connection
+    /// ```
+    #[test]
+    #[ignore = "needs a camera and PipeWire"]
+    fn the_camera_streams_over_a_passed_in_connection() {
+        let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap();
+        let socket = Path::new(&runtime).join("pipewire-0");
+        let connection = UnixStream::connect(socket).expect("no PipeWire");
+        // With the usual socket hidden, only the passed-in connection can
+        // reach PipeWire, so a pass shows that it was used.
+        assert_eq!(
+            std::env::var("PIPEWIRE_REMOTE").as_deref(),
+            Ok("/nonexistent"),
+            "run this test with PIPEWIRE_REMOTE=/nonexistent"
+        );
+        let access = Access::Portal(connection.into());
+
+        gst::init().unwrap();
+        let (_, path) = v4l2::capture_devices()
+            .into_iter()
+            .next()
+            .expect("no video device");
+        for round in 1..=2 {
+            let source = source(&access, &path).expect("camera not found");
+            source.set_property("num-buffers", 30i32);
+            let filter = gst::ElementFactory::make("capsfilter")
+                .property("caps", gst::Caps::builder("video/x-raw").build())
+                .build()
+                .unwrap();
+            let sink = gst::ElementFactory::make("fakesink").build().unwrap();
+            let pipeline = gst::Pipeline::new();
+            let chain = [source, filter, sink];
+            pipeline.add_many(&chain).unwrap();
+            gst::Element::link_many(&chain).unwrap();
+            pipeline.set_state(gst::State::Playing).unwrap();
+            let ended = pipeline.bus().unwrap().timed_pop_filtered(
+                gst::ClockTime::from_seconds(20),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            );
+            pipeline.set_state(gst::State::Null).unwrap();
+            let ended = ended.expect("no frames within 20 s");
+            assert!(
+                matches!(ended.view(), gst::MessageView::Eos(_)),
+                "round {round}: {ended:?}"
+            );
+            eprintln!("round {round}: 30 frames from {}", path.display());
+        }
     }
 }
