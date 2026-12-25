@@ -16,6 +16,10 @@ pub const EXPOSURE_MODE: u32 = 0x009a_0901;
 pub const EXPOSURE_AUTOMATIC: i64 = 0;
 pub const GAIN: u32 = 0x0098_0913;
 
+/// The most entries a V4L2 menu control can have: the kernel tracks which
+/// ones are valid in a 64-bit mask.
+const MENU_LIMIT: usize = 64;
+
 pub struct UvcCamera {
     file: File,
     path: PathBuf,
@@ -27,7 +31,11 @@ impl UvcCamera {
     }
 
     fn menu(&self, q: &v4l2::QueryCtrl) -> Vec<(i64, String)> {
+        // The range comes from the device. A menu cannot have more than
+        // `MENU_LIMIT` entries, so a device that claims more is not asked
+        // about each one.
         (q.minimum.max(0)..=q.maximum)
+            .take(MENU_LIMIT)
             .filter_map(|index| {
                 let mut item = v4l2::QueryMenu::zeroed();
                 item.id = q.id;

@@ -489,7 +489,10 @@ impl Ui {
     }
 
     fn toast(&self, text: &str) {
-        self.toasts.add_toast(adw::Toast::new(text));
+        // Not markup: some of this text comes from the camera or the
+        // system.
+        let toast = adw::Toast::builder().title(text).use_markup(false).build();
+        self.toasts.add_toast(toast);
     }
 
     // ---- cameras -------------------------------------------------------

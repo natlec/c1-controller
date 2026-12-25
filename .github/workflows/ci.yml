@@ -3,6 +3,9 @@
 #
 # To release: raise `version` in Cargo.toml, add a matching <release> to the
 # metainfo file, and merge to main.
+#
+# Actions are pinned to a commit, with the version it belongs to in a
+# comment. Dependabot keeps both up to date.
 
 name: CI
 
@@ -11,6 +14,9 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # Weekly, so that a newly published advisory shows up without a push.
+  schedule:
+    - cron: "17 6 * * 1"
 
 permissions:
   contents: read
@@ -20,11 +26,22 @@ env:
   BUNDLE: c1-controller.flatpak
 
 jobs:
-  check:
-    name: Check
+  audit:
+    name: Audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Check dependencies against the RustSec advisory database
+        run: make audit
+
+  check:
+    name: Check
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The DevContainer image has every build dependency, so the checks run
       # in the same environment as local development.
       - name: Build the development image
@@ -36,13 +53,14 @@ jobs:
 
   flatpak:
     name: Flatpak
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
       options: --privileged
     steps:
-      - uses: actions/checkout@v7
-      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6.8
         with:
           manifest-path: ${{ env.APP_ID }}.yml
           bundle: ${{ env.BUNDLE }}
@@ -50,17 +68,20 @@ jobs:
 
   release:
     name: Release
-    needs: [check, flatpak]
+    needs: [audit, check, flatpak]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # For the build provenance attestation.
+      id-token: write
+      attestations: write
     # Two pushes in quick succession must not both create the release.
     concurrency: release
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Read the version
         id: version
         run: |
@@ -78,12 +99,23 @@ jobs:
             echo "::error::data/$APP_ID.metainfo.xml has no <release> for $version"
             exit 1
           }
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.version.outputs.new == 'true'
         with:
           name: flatpak
+      # Lets anyone check that a downloaded bundle was built by this
+      # workflow from this repository:
+      #   gh attestation verify c1-controller.flatpak --repo <owner>/<repo>
+      - name: Attest the bundle's provenance
+        if: steps.version.outputs.new == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ env.BUNDLE }}
       - name: Publish the release
         if: steps.version.outputs.new == 'true'
-        run: >
-          gh release create "${{ steps.version.outputs.tag }}" "$BUNDLE"
-          --target "$GITHUB_SHA" --generate-notes
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          sha256sum "$BUNDLE" > "$BUNDLE.sha256"
+          gh release create "$TAG" "$BUNDLE" "$BUNDLE.sha256" \
+            --target "$GITHUB_SHA" --generate-notes

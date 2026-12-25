@@ -1,0 +1,16 @@
+# Opens pull requests for new versions of the crates in Cargo.lock and of the
+# actions the workflows use.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      # One pull request for compatible updates, not one per crate.
+      compatible:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

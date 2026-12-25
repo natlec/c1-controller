@@ -56,6 +56,10 @@ test: ## Run tests that don't need a camera
 doc: ## Build internal documentation, failing on warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items
 
+.PHONY: audit
+audit: ## Check dependencies for known vulnerabilities (needs cargo-audit)
+	cargo audit
+
 ##@ Test with plugged-in Opal C1
 
 # Hardware tests share one camera, hence only run one at a time

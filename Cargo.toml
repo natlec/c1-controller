@@ -11,7 +11,7 @@ libc = "0.2"
 # Both are already dependencies of glib. Used for channels to the UI thread.
 futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false }
-sha2 = "0.11.2"
+sha2 = "0.11.3"
 soup = { version = "0.9.0", package = "soup3" }
 lzma-rs = "0.3.0"
 glib-unix = "0.22.8"
@@ -26,6 +26,9 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+# Sizes and counts read from a device are used in arithmetic. An overflow
+# stops the application instead of carrying on with a wrapped value.
+overflow-checks = true
 
 [lints.clippy]
 disallowed_macros = "warn"
