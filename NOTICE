@@ -1,0 +1,22 @@
+C1 Controller
+Copyright (c) 2026 Nathan Lecompte
+Licensed under the MIT License. See LICENSE.
+
+This software includes work derived from other projects.
+
+c1-tune
+https://github.com/ryankirkman/c1-tune-omarchy
+Copyright (c) 2026 Ryan Kirkman
+Licensed under the MIT License, the terms of which are those in LICENSE.
+
+    The encoders in src/opal/ (the boot image, pipeline schema, RPC requests,
+    libnop serialization, camera control messages and the XLink header
+    layout) follow c1-tune's implementation, and their tests compare against
+    its reference bytes.
+
+Not covered by the licence above:
+
+DepthAI firmware
+    The firmware the application loads into the camera is not part of this
+    repository and is not distributed with the application. It is downloaded
+    from its maker, Luxonis, and remains under Luxonis's terms.

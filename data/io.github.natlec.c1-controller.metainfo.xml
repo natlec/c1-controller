@@ -1,25 +1,62 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 Nathan Lecompte -->
 <component type="desktop-application">
   <id>io.github.natlec.c1-controller</id>
   <name>C1 Controller</name>
   <summary>Controls for the Opal C1 webcam</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
+  <developer id="io.github.natlec">
+    <name>Nathan Lecompte</name>
+  </developer>
+  <url type="homepage">https://github.com/natlec/c1-controller</url>
+  <url type="vcs-browser">https://github.com/natlec/c1-controller</url>
+  <url type="bugtracker">https://github.com/natlec/c1-controller/issues</url>
   <description>
     <p>
-      A small control panel for the Opal C1 webcam: exposure, gain, image
-      settings and a live preview.
+      Controller is a small GTK4/libadwaita application for the
+      first-generation Opal C1 webcam to replace the functionality originally
+      only offered by the proprietary Opal Composer software. It currently
+      supports controlling the Opal C1 camera beyond the standard UVC
+      controls, including:
+    </p>
+    <ul>
+      <li><em>Output resolution:</em> 720p, 1080p, 1440p, or 4K.</li>
+      <li><em>Exposure:</em> Mode, time, and gain in manual mode.</li>
+      <li><em>Focus:</em> Automatic or manual.</li>
+      <li><em>White balance:</em> Automatic or manual.</li>
+      <li><em>UVC:</em> Brightness, contrast, saturation, hue, sharpness, anti-flicker, and backlight compensation.</li>
+    </ul>
+    <p>
+      By default, Controller runs in the background when closed, and supports
+      AppIndicator and KStatusNotifierItem for those using the GNOME shell
+      extension.
+    </p>
+    <p>
+      For some functionality, the Opal C1 requires loading the DepthAI
+      firmware into the camera's RAM (similar to what Opal's original Composer
+      software did). This can be enabled when first starting Controller via
+      the optional download prompt. The download is verified by comparing the
+      SHA-512 hashes against the hashes embedded within Controller, and the
+      firmware is cached locally at <code>~/.var/app/io.github.natlec.c1-controller/data/c1-controller/</code>
+      for all future sessions.
+    </p>
+    <p>
+      Before continuing with the install and plugging-in the Opal C1 camera:
+      Controller requires a custom <code>udev</code> rule to access the
+      camera's USB device node when uploading the DepthAI firmware to the Opal
+      C1 memory bus. Controller prompts with instructions to install the rule when it first tries to unlock the camera.
     </p>
   </description>
   <launchable type="desktop-id">io.github.natlec.c1-controller.desktop</launchable>
   <screenshots>
     <screenshot type="default">
       <caption>Focus and white balance controls below the live preview</caption>
-      <image>https://raw.githubusercontent.com/natlec/c1-controller/v0.5.0/static/screenshot.png</image>
+      <image>https://raw.githubusercontent.com/natlec/c1-controller/v1.0.0/static/screenshot.png</image>
     </screenshot>
   </screenshots>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="0.7.0" date="2026-12-25"/>
+    <release version="1.0.0" date="2026-12-25"/>
   </releases>
 </component>

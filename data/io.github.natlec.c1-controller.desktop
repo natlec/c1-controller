@@ -5,5 +5,5 @@ Comment=Adjust exposure, image and focus settings of an Opal C1 webcam
 Exec=c1-controller
 Icon=io.github.natlec.c1-controller
 Terminal=false
-Categories=AudioVideo;Video;Utility;GTK;
+Categories=AudioVideo;Video;Utility;
 Keywords=webcam;camera;opal;exposure;focus;

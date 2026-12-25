@@ -1,8 +1,10 @@
 [package]
 name = "c1-controller"
-version = "0.7.0"
+version = "1.0.0"
 edition = "2024"
-description = "Libadwaita application for the Opal C1 webcam"
+description = "Controls for the Opal C1 webcam."
+license = "MIT"
+repository = "https://github.com/natlec/c1-controller"
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }

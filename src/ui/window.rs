@@ -37,6 +37,11 @@ const CSS: &str = "
 .collapsed:focus-within .autohide { opacity: 1; }
 ";
 
+// Legal notices for the About dialog. They match LICENSE and NOTICE.
+const COPYRIGHT: &str = "© 2026 Nathan Lecompte";
+const C1_TUNE: &str = "c1-tune";
+const C1_TUNE_COPYRIGHT: &str = "© 2026 Ryan Kirkman";
+
 /// The window's default width, and the preview height that shows 16:9 video
 /// at that width without bars.
 const DEFAULT_WIDTH: i32 = 400;
@@ -1186,14 +1191,24 @@ impl Ui {
     }
 
     fn about(&self) {
-        adw::AboutDialog::builder()
+        let about = adw::AboutDialog::builder()
             .application_name(strings::APP_NAME)
             .application_icon(APP_ID)
             .version(env!("CARGO_PKG_VERSION"))
             .comments(strings::APP_SUMMARY)
+            .website(env!("CARGO_PKG_REPOSITORY"))
+            .copyright(COPYRIGHT)
             .license_type(gtk::License::MitX11)
-            .build()
-            .present(Some(&self.window));
+            .build();
+        // The MIT licence asks that the notice of work this is derived from
+        // is kept with it (see the NOTICE file).
+        about.add_legal_section(
+            C1_TUNE,
+            Some(C1_TUNE_COPYRIGHT),
+            gtk::License::MitX11,
+            None,
+        );
+        about.present(Some(&self.window));
     }
 }
 
