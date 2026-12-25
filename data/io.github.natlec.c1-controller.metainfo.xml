@@ -12,8 +12,14 @@
     </p>
   </description>
   <launchable type="desktop-id">io.github.natlec.c1-controller.desktop</launchable>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Focus and white balance controls below the live preview</caption>
+      <image>https://raw.githubusercontent.com/natlec/c1-controller/v0.5.0/static/screenshot.png</image>
+    </screenshot>
+  </screenshots>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="0.4.0" date="2026-12-25"/>
+    <release version="0.5.0" date="2026-12-25"/>
   </releases>
 </component>
