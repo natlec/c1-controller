@@ -35,6 +35,17 @@ clean: ## Remove build output
 	cargo clean
 	rm -rf $(BUILD_DIR) .flatpak-builder
 
+# Cargo.toml, Cargo.lock and the metainfo file all carry the version. CI
+# builds with --locked and the release job reads the metainfo file, so they
+# have to change together.
+.PHONY: bump
+bump: ## Set version everywhere: make bump VERSION=1.2.3
+	@echo "$(VERSION)" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$' || { echo "Give a version: make bump VERSION=1.2.3"; exit 1; }
+	sed -i '0,/^version = ".*"/s//version = "$(VERSION)"/' Cargo.toml
+	cargo update --package c1-controller
+	sed -i 's|<release version="[^"]*" date="[^"]*"/>|<release version="$(VERSION)" date="'"$$(date +%F)"'"/>|' data/$(APP_ID).metainfo.xml
+	@echo "Version is now $(VERSION). Run 'make check', then commit Cargo.toml, Cargo.lock and the metainfo file."
+
 ##@ Check
 
 .PHONY: check

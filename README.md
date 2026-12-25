@@ -4,7 +4,7 @@
 </p>
 <br>
 <p align="center">
-  Controller for the first-generation Opal C1 webcam on Linux.
+  Controls for the Opal C1 webcam on Linux.
 </p>
 <p align="center">
   <b>
