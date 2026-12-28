@@ -2,7 +2,7 @@
 #
 # Run `make` or `make help` to list the targets.
 
-APP_ID    := io.github.natlec.c1-controller
+APP_ID    := com.natlec.c1
 MANIFEST  := $(APP_ID).yml
 BUILD_DIR := build-dir
 

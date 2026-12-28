@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Copyright 2026 Nathan Lecompte -->
 <component type="desktop-application">
-  <id>io.github.natlec.c1-controller</id>
+  <id>com.natlec.c1</id>
   <name>C1 Controller</name>
   <summary>Controls for the Opal C1 webcam</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
-  <developer id="io.github.natlec">
+  <developer id="com.natlec">
     <name>Nathan Lecompte</name>
   </developer>
   <url type="homepage">https://c1.natlec.com</url>
@@ -38,7 +38,7 @@
       software did). This can be enabled when first starting Controller via
       the optional download prompt. The download is verified by comparing the
       SHA-512 hashes against the hashes embedded within Controller, and the
-      firmware is cached locally at <code>~/.var/app/io.github.natlec.c1-controller/data/c1-controller/</code>
+      firmware is cached locally at <code>~/.var/app/com.natlec.c1/data/c1-controller/</code>
       for all future sessions.
     </p>
     <p>
@@ -48,7 +48,10 @@
       C1 memory bus. Controller prompts with instructions to install the rule when it first tries to unlock the camera.
     </p>
   </description>
-  <launchable type="desktop-id">io.github.natlec.c1-controller.desktop</launchable>
+  <launchable type="desktop-id">com.natlec.c1.desktop</launchable>
+  <replaces>
+    <id>io.github.natlec.c1-controller</id>
+  </replaces>
   <screenshots>
     <screenshot type="default">
       <caption>Focus and white balance controls below the live preview</caption>
@@ -57,6 +60,6 @@
   </screenshots>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.4.0" date="2026-12-28"/>
+    <release version="1.4.1" date="2026-12-28"/>
   </releases>
 </component>

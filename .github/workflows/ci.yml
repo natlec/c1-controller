@@ -22,7 +22,7 @@ permissions:
   contents: read
 
 env:
-  APP_ID: io.github.natlec.c1-controller
+  APP_ID: com.natlec.c1
   BUNDLE: c1-controller.flatpak
 
 jobs:

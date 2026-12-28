@@ -16,7 +16,7 @@ use crate::strings;
 use futures_channel::mpsc;
 use futures_util::StreamExt;
 
-pub const APP_ID: &str = "io.github.natlec.c1-controller";
+pub const APP_ID: &str = "com.natlec.c1";
 
 /// `.autohide` widgets float on top of the window's content. While the
 /// window is collapsed to the preview they fade out unless the pointer or the

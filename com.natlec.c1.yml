@@ -1,4 +1,4 @@
-app-id: io.github.natlec.c1-controller
+app-id: com.natlec.c1
 runtime: org.gnome.Platform
 runtime-version: '51'
 sdk: org.gnome.Sdk
@@ -37,10 +37,10 @@ modules:
       - cargo --offline fetch --manifest-path Cargo.toml
       - cargo build --offline --release --locked
       - install -Dm755 target/release/c1-controller /app/bin/c1-controller
-      - install -Dm644 data/io.github.natlec.c1-controller.desktop -t /app/share/applications
-      - install -Dm644 data/io.github.natlec.c1-controller.metainfo.xml -t /app/share/metainfo
-      - for dir in data/icons/hicolor/*/apps; do install -Dm644 "$dir/io.github.natlec.c1-controller.png" -t "/app/share/icons/hicolor/$(basename "$(dirname "$dir")")/apps"; done
-      - install -Dm644 LICENSE NOTICE -t /app/share/licenses/io.github.natlec.c1-controller
+      - install -Dm644 data/com.natlec.c1.desktop -t /app/share/applications
+      - install -Dm644 data/com.natlec.c1.metainfo.xml -t /app/share/metainfo
+      - for dir in data/icons/hicolor/*/apps; do install -Dm644 "$dir/com.natlec.c1.png" -t "/app/share/icons/hicolor/$(basename "$(dirname "$dir")")/apps"; done
+      - install -Dm644 LICENSE NOTICE -t /app/share/licenses/com.natlec.c1
     sources:
       - type: dir
         path: .
