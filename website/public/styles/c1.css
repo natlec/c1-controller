@@ -13,7 +13,7 @@
 nav li a,
 nav li a.primary,
 nav li a.active {
-    padding: 4px;
+    padding: 4px
 }
 
 span.primary-tag {
@@ -21,27 +21,48 @@ span.primary-tag {
     border-radius: 4px;
     color: var(--c-5);
     background: var(--c-1);
-    font: 700 .781em/1.5 'IBM Plex Mono', sans-serif, system-ui;
+    font: 700 .781em/1.5 'IBM Plex Mono', sans-serif, system-ui
 }
 a.primary-has-tag {
-    text-decoration: none;
+    text-decoration: none
 }
 a.primary-has-tag span.primary-label {
     text-decoration-line: underline;
     text-decoration-thickness: 3px;
-    text-decoration-color: var(--c-3);
+    text-decoration-color: var(--c-3)
 }
 a.primary-has-tag:hover span.primary-label,
 a.primary-has-tag:focus-visible span.primary-label,
 a.primary-has-tag:focus-within span.primary-label  {
-    text-decoration: none;
+    text-decoration: none
 }
 a.primary-has-tag:focus-visible span.primary-tag,
 a.primary-has-tag:focus-within span.primary-tag  {
     color: var(--p2);
-    background: var(--lh);
+    background: var(--lh)
 }
 a.primary-has-tag span.primary-tag {
     margin: 0 0 0 4px;
-    text-decoration: none;
+    text-decoration: none
+}
+
+.code-comment {
+    color: var(--c-2)
+}
+
+.list-numbered {
+    counter-reset: item;
+}
+.list-numbered li::before {
+    content: counter(item);
+    counter-increment: item;
+    display: block;
+    position: absolute;
+    width: 16px;
+    height: 16px;
+    color: var(--c-3);
+    background: none;
+    font: 700 1.44em/1.5 'IBM Plex Mono', sans-serif, system-ui;
+    left: -32px;
+    top: -4px
 }

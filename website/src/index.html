@@ -19,7 +19,7 @@
     <meta property="og:type" content="website">
     <link rel="canonical" href="https://c1.natlec.com">
     <link type="text/css" href="https://natlec.com/styles/base.css" rel="stylesheet" media="all">
-    <link type="text/css" href="/styles/theme-c1.css" rel="stylesheet" media="all">
+    <link type="text/css" href="/styles/c1.css" rel="stylesheet" media="all">
 </head>
 
 <body class="h-card">
@@ -49,27 +49,6 @@
                         <span>GitHub</span>
                     </a>
                 </li>
-                <li>
-                    <a class="primary primary-has-tag" href="https://github.com/natlec/c1-controller/releases/latest/download/c1-controller.flatpak" rel="noopener noreferrer" title="Download latest release">
-                        <span class="primary-icon">
-                            <svg aria-label="Download icon" width="16" height="16" viewbox="0 0 24 24" fill="none"
-                                xmlns="http://www.w3.org/2000/svg">
-                                <g clip-path="url(#a)">
-                                    <path d="m12 18-7.5-7.5 2.1-2.175 3.9 3.9V0h3v12.225l3.9-3.9 2.1 2.175zm-9 6q-1.23 0-2.115-.885T0 21v-4.5h3V21h18v-4.5h3V21q0 1.23-.885 2.115T21 24z" fill="currentColor" />
-                                </g>
-                                <defs>
-                                    <clipPath id="a">
-                                        <path fill="#fff" d="M0 0h24v24H0z"/>
-                                    </clipPath>
-                                </defs>
-                            </svg>
-                        </span>
-                        <span class="primary-label">Flatpak</span>
-                        <span class="primary-tag">
-                            LATEST_VERSION
-                        </span>
-                    </a>
-                </li>
             </ul>
         </nav>
     </header>
@@ -85,14 +64,7 @@
             <h3 class="assistive-hide">Information</h3>
             <p>
                 Controller is a small GTK4/libadwaita application for the first-generation Opal C1 webcam to replace 
-                the functionality originally only offered by the proprietary Opal Composer software.
-            </p>
-        </section>
-        <hr>
-        <section id="features">
-            <h3 class="assistive-hide">Features</h3>
-            <p>
-                It currently supports controlling the Opal C1 camera beyond the standard UVC controls, including:
+                the functionality originally offered by the proprietary Opal Composer software. It currently supports controlling the Opal C1 camera beyond the standard UVC controls, including:
             </p>
             <ul class="list">
                 <li>
@@ -111,9 +83,66 @@
                     <strong class="primary">UVC:</strong> Brightness, contrast, saturation, hue, sharpness, anti-flicker, and backlight compensation.
                 </li>
             </ul>
-            <p>
-                By default, Controller runs in the background when closed, and supports <a href="https://extensions.gnome.org/extension/615/appindicator-support/" rel="noopener noreferrer" target="_blank">AppIndicator and KStatusNotifierItem</a> for those using the GNOME shell extension.
-            </p>
+        </section>
+        <hr>
+        <section id="installation">
+            <h3 class="h4 primary">Installation</h3>
+            <ol class="list list-numbered">
+                <li>
+                    <strong class="primary">Download C1 Controller Repository</strong>
+                    <p>
+                        This can also be downloaded and extracted manually from the <a href="https://github.com/natlec/c1-controller" rel="noopener noreferrer" target="_blank">C1 Controller repository on GitHub</a>; otherwise, the following commands should work on most Linux machines:
+                    </p>
+                    <code>
+                        <pre class="code-comment"># Download repo from GitHub</pre>
+                        <pre>curl -LO https://github.com/natlec/c1-controller/archive/refs/heads/main.zip</pre>
+                        <pre>
+ </pre>
+                        <pre class="code-comment"># Extract repo & navigate to root directory</pre>
+                        <pre>unzip main.zip -d c1-controller && cd c1-controller</pre>
+                    </code>
+                </li>
+                <li>
+                    <strong class="primary">Run install script for udev rules</strong>
+                    <p>
+                        Controller requires a custom <a href="https://github.com/natlec/c1-controller/tree/main/udev" rel="noopener noreferrer" target="_blank">udev rule</a> to access the camera's USB device node when uploading the DepthAI firmware to the Opal C1 memory bus. You can install these by running the following command within the root directory of the previously downloaded repository:
+                    </p>
+                    <code>
+                        <pre class="code-comment"># Within root directory > Install custom udev rule</pre>
+                        <pre>make udev</pre>
+                    </code>
+                </li>
+                <li>
+                    <strong class="primary">Install latest Flatpak release</strong>
+                    <p>
+                        Once the udev rule is installed, you can download and install the latest Flatpak release of Controller as follows:
+                    </p>
+                    <p>
+                        <a class="primary primary-has-tag" href="https://github.com/natlec/c1-controller/releases/latest/download/c1-controller.flatpak" rel="noopener noreferrer" title="Download latest release">
+                            <span class="primary-icon">
+                                <svg aria-label="Download icon" width="16" height="16" viewbox="0 0 24 24" fill="none"
+                                    xmlns="http://www.w3.org/2000/svg">
+                                    <g clip-path="url(#a)">
+                                        <path d="m12 18-7.5-7.5 2.1-2.175 3.9 3.9V0h3v12.225l3.9-3.9 2.1 2.175zm-9 6q-1.23 0-2.115-.885T0 21v-4.5h3V21h18v-4.5h3V21q0 1.23-.885 2.115T21 24z" fill="currentColor" />
+                                    </g>
+                                    <defs>
+                                        <clipPath id="a">
+                                            <path fill="#fff" d="M0 0h24v24H0z"/>
+                                        </clipPath>
+                                    </defs>
+                                </svg>
+                            </span>
+                            <span class="primary-label">Flatpak</span>
+                            <span class="primary-tag">
+                                ${LATEST_VERSION}
+                            </span>
+                        </a>
+                    </p>
+                    <p>
+                        For other installation methods or details on building Controller yourself, you can refer to the <a href="https://github.com/natlec/c1-controller/blob/main/README.md" rel="noopener noreferrer" target="_blank">README</a>.
+                    </p>
+                </li>
+            </ol>
         </section>
     </main>
     <script type="application/ld+json">

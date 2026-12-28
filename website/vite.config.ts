@@ -16,7 +16,7 @@ export default defineConfig({
         basicSsl(),
         {
             name: 'latest-version',
-            transformIndexHtml: (html) => html.replaceAll('LATEST_VERSION', `v${version}`),
+            transformIndexHtml: (html) => html.replaceAll('${LATEST_VERSION}', `${version}`),
         },
     ],
     server: {

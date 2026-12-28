@@ -22,7 +22,7 @@
 
 ## Introduction
 
-Controller is a small GTK4/libadwaita application for the first-generation Opal C1 webcam to replace the functionality originally only offered by the proprietary Opal Composer software. It currently supports controlling the Opal C1 camera beyond the standard UVC controls, including:
+Controller is a small GTK4/libadwaita application for the first-generation Opal C1 webcam to replace the functionality originally offered by the proprietary Opal Composer software. It currently supports controlling the Opal C1 camera beyond the standard UVC controls, including:
 - **Output resolution:** 720p, 1080p, 1440p, or 4K.
 - **Exposure:** Mode, time, and gain in manual mode.
 - **Focus:** Automatic or manual.
@@ -38,7 +38,7 @@ For some functionality, the Opal C1 requires loading the [DepthAI firmware](http
 **Before continuing with the install and plugging-in the Opal C1 camera:** Controller requires a custom `udev` rule to access the camera's USB device node when uploading the DepthAI firmware to the Opal C1 memory bus:
 
 ```sh
-# Within the root directory > Install custom udev rule
+# Within root directory > Install custom udev rule
 make udev
 ```
 
@@ -49,7 +49,7 @@ Without the rule, Controller prompts with instructions to install the rule when 
 Releases for Controller are automatically built via GitHub Actions from main and are available for download as follows:
 
 ```sh
-# Download the latest release
+# Download latest release
 curl -LO https://github.com/natlec/c1-controller/releases/latest/download/c1-controller.flatpak
 
 # Install Controller
@@ -61,13 +61,13 @@ flatpak install --user c1-controller.flatpak
 To build and install the Flatpak from source:
 
 ```sh
-# Install Flatpak builder and dependencies
+# Install Flatpak builder & dependencies
 sudo dnf install flatpak-builder python3-aiohttp python3-tomlkit
 
-# Within the root directory > Build and install Controller
+# Within root directory > Build & install Controller
 make flatpak
 
-# Within the root directory > Run Controller
+# Within root directory > Run Controller
 make flatpak-run
 ```
 
