@@ -1,0 +1,71 @@
+# Builds the website in website/ and publishes website/dist to GitHub Pages,
+# served at c1.natlec.com.
+#
+# Pull requests only build, so a broken site is caught before it reaches main.
+#
+# The repository's Pages source has to be "GitHub Actions", and the custom
+# domain is set there too (Settings > Pages); a CNAME file is not used with
+# this kind of deployment.
+
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - website/**
+      # The site shows the app's version, read from here at build time.
+      - Cargo.toml
+      - .github/workflows/pages.yml
+  pull_request:
+    paths:
+      - website/**
+      # The site shows the app's version, read from here at build time.
+      - Cargo.toml
+      - .github/workflows/pages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # The major version the DevContainer's Fedora image ships.
+          node-version: 22
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: github.event_name != 'pull_request'
+        with:
+          path: website/dist
+
+  deploy:
+    name: Deploy
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    # A newer push waits for the deployment in progress instead of
+    # cancelling it half way.
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: deployment

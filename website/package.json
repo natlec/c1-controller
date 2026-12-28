@@ -1,0 +1,15 @@
+{
+    "name": "c1.natlec.com",
+    "type": "module",
+    "scripts": {
+        "start": "vite",
+        "build": "vite build",
+        "preview": "vite preview"
+    },
+    "devDependencies": {
+        "@types/node": "^26.1.2",
+        "@vitejs/plugin-basic-ssl": "^2.3.0",
+        "typescript": "^7.0.2",
+        "vite": "latest"
+    }
+}

@@ -1,4 +1,8 @@
-/target
-/build-dir
-/.flatpak-builder
-/cargo-sources.json
+.vscode
+node_modules
+env
+dist
+target
+build-dir
+.flatpak-builder
+cargo-sources.json

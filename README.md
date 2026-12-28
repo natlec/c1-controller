@@ -16,7 +16,7 @@
 </p>
 <br>
 <p align="center">
-    <img alt="Screenshot of Controller with a lemon in the viewport and custom focus controls" src="/static/screenshot.png" width="400">
+    <img alt="Screenshot of Controller with a lemon in the viewport and custom focus controls" src="https://c1.natlec.com/images/screenshot.png" width="400">
 </p>
 <br>
 

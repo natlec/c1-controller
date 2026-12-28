@@ -10,4 +10,5 @@ RUN dnf -y install --setopt=install_weak_deps=False \
         pipewire-libs pipewire-gstreamer pipewire-utils \
         openssl3-libs \
         python3 python3-aiohttp python3-tomlkit \
+        nodejs nodejs-npm \
     && dnf clean all

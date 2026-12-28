@@ -1,5 +1,5 @@
-# Opens pull requests for new versions of the crates in Cargo.lock and of the
-# actions the workflows use.
+# Opens pull requests for new versions of the crates in Cargo.lock, of the
+# website's npm packages, and of the actions the workflows use.
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -8,6 +8,13 @@ updates:
       interval: weekly
     groups:
       # One pull request for compatible updates, not one per crate.
+      compatible:
+        update-types: [minor, patch]
+  - package-ecosystem: npm
+    directory: /website
+    schedule:
+      interval: weekly
+    groups:
       compatible:
         update-types: [minor, patch]
   - package-ecosystem: github-actions

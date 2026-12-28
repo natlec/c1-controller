@@ -1,0 +1,47 @@
+:root,
+::before {
+    --p1: #fff;
+    --c-1: color-mix(in oklch, oklch(0.96 0.022 295), var(--p1) 4%);
+    --c-2: color-mix(in oklch, oklch(0.68 0.02 295), var(--p1) 4%);
+    --c-3: color-mix(in oklch, oklch(0.48 0.018 295), var(--p1) 2%);
+    --c-4: color-mix(in oklch, oklch(0.32 0.016 295), var(--p1) 2%);
+    --c-5: oklch(20% .012 295);
+    --lh: #000;
+    --p2: color-mix(in oklch, oklch(0.86 0.2 121.16), var(--p1) 8%);
+}
+
+nav li a,
+nav li a.primary,
+nav li a.active {
+    padding: 4px;
+}
+
+span.primary-tag {
+    padding: 2px 4px;
+    border-radius: 4px;
+    color: var(--c-5);
+    background: var(--c-1);
+    font: 700 .781em/1.5 'IBM Plex Mono', sans-serif, system-ui;
+}
+a.primary-has-tag {
+    text-decoration: none;
+}
+a.primary-has-tag span.primary-label {
+    text-decoration-line: underline;
+    text-decoration-thickness: 3px;
+    text-decoration-color: var(--c-3);
+}
+a.primary-has-tag:hover span.primary-label,
+a.primary-has-tag:focus-visible span.primary-label,
+a.primary-has-tag:focus-within span.primary-label  {
+    text-decoration: none;
+}
+a.primary-has-tag:focus-visible span.primary-tag,
+a.primary-has-tag:focus-within span.primary-tag  {
+    color: var(--p2);
+    background: var(--lh);
+}
+a.primary-has-tag span.primary-tag {
+    margin: 0 0 0 4px;
+    text-decoration: none;
+}

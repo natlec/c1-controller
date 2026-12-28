@@ -30,7 +30,9 @@
     // The app's saved focus and white balance settings.
     "source=c1-controller-config,target=/root/.config/c1-controller,type=volume"
   ],
-  "postCreateCommand": "sh .devcontainer/fetch-firmware.sh",
+  // The website's development server (`npm start` in website/).
+  "forwardPorts": [1999],
+  "postCreateCommand": "sh .devcontainer/fetch-firmware.sh && npm --prefix website ci",
   "postStartCommand": "sh .devcontainer/video-nodes.sh",
   "containerEnv": {
     "XDG_RUNTIME_DIR": "/run/user/0",
