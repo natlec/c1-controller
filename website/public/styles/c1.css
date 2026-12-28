@@ -21,7 +21,7 @@ span.primary-tag {
     border-radius: 4px;
     color: var(--c-5);
     background: var(--c-1);
-    font: 700 .781em/1.5 'IBM Plex Mono', sans-serif, system-ui
+    font: 700 italic .781em/1.5 'IBM Plex Mono', sans-serif, system-ui
 }
 a.primary-has-tag {
     text-decoration: none
@@ -62,7 +62,7 @@ a.primary-has-tag span.primary-tag {
     height: 16px;
     color: var(--c-3);
     background: none;
-    font: 700 1.44em/1.5 'IBM Plex Mono', sans-serif, system-ui;
+    font: 700 italic 1.44em/1.5 'IBM Plex Mono', sans-serif, system-ui;
     left: -32px;
     top: -4px
 }
