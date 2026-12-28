@@ -48,6 +48,7 @@ a.primary-has-tag span.primary-tag {
 
 .list-numbered {
     counter-reset: item;
+    padding: 0 0 0 24px
 }
 .list-numbered li::before {
     content: counter(item);

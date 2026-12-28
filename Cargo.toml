@@ -1,8 +1,8 @@
 [package]
 name = "c1-controller"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2024"
-description = "Controls for the Opal C1 webcam."
+description = "Controls for the Opal C1 webcam on Linux."
 license = "MIT"
 repository = "https://github.com/natlec/c1-controller"
 

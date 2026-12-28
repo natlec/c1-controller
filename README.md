@@ -22,7 +22,7 @@
 
 ## Introduction
 
-Controller is a small GTK4/libadwaita application for the first-generation Opal C1 webcam to replace the functionality originally offered by the proprietary Opal Composer software. It currently supports controlling the Opal C1 camera beyond the standard UVC controls, including:
+C1 Controller (aka. Controller) is a small GTK4 application for the first-generation Opal C1 webcam. It replaces functionality originally offered by Opal's proprietary Composer software, which was only available for macOS at the time. Controller currently extends the Opal C1 controls beyond just UVC (webcam controls included in most operating systems by default), including:
 - **Output resolution:** 720p, 1080p, 1440p, or 4K.
 - **Exposure:** Mode, time, and gain in manual mode.
 - **Focus:** Automatic or manual.
@@ -33,23 +33,21 @@ By default, Controller runs in the background when closed, and supports [AppIndi
 
 ## Installation
 
-For some functionality, the Opal C1 requires loading the [DepthAI firmware](https://artifacts.luxonis.com/repositories/luxonis-myriad-snapshot-local) into the camera's RAM (similar to what Opal's original Composer software did). This can be enabled when first starting Controller via the optional download prompt. The download is verified by comparing the SHA-512 hashes against the hashes embedded within Controller, and the firmware is cached locally at `~/.local/share/c1-controller/` for all future sessions.
+For some functionality, Controller requires loading the [DepthAI firmware](https://artifacts.luxonis.com/repositories/luxonis-myriad-snapshot-local) into the Opal C1 webcam's RAM (same as what Opal's original Composer software did). This can be enabled when first starting Controller via the optional download prompt. All firmware-related downloads are verified by comparing the SHA-512 hashes against the hashes embedded within Controller, and the firmware data is cached locally for all future sessions.
 
-**Before continuing with the install and plugging-in the Opal C1 camera:** Controller requires a custom `udev` rule to access the camera's USB device node when uploading the DepthAI firmware to the Opal C1 memory bus:
+**Before continuing with the install and plugging-in the Opal C1 webcam:** Controller requires a custom `udev` rule to access the webcam's USB device node when uploading the DepthAI firmware to the memory bus:
 
 ```sh
 # Within root directory > Install custom udev rule
 make udev
 ```
 
-Without the rule, Controller prompts with instructions to install the rule when it first tries to unlock the camera.
-
 ### Install from Flatpak
 
-Releases for Controller are automatically built via GitHub Actions from main and are available for download as follows:
+Releases for Controller are automatically built via GitHub Actions from the `main` branch and are available for download as follows:
 
 ```sh
-# Download latest release
+# Download latest release from GitHub
 curl -LO https://github.com/natlec/c1-controller/releases/latest/download/c1-controller.flatpak
 
 # Install Controller
@@ -73,19 +71,19 @@ make flatpak-run
 
 ## Development
 
-For local development, the included DevContainer supplies all the necessary dependencies needed to build, test, and run Controller with a plugged-in Opal C1 camera or a virtual demo camera .
+For local development, the included DevContainer supplies all the necessary dependencies needed to build, test, and run Controller with a plugged-in Opal C1 webcam or a virtual demo camera.
 
 ### Testing
 
 All test fixtures are listed under `src/opal/tests.rs` and `src/camera/c1/tests.rs`.
 
-To run all tests which do not require a plugged-in Opal C1 camera:
+To run all tests which do not require a plugged-in Opal C1 webcam:
 
 ```sh
 make test
 ```
 
-To run tests which require a plugged-in Opal C1 camera, you need to run them by name:
+To run tests which require a plugged-in Opal C1 webcam, you need to run them by name:
 
 ```sh
 make test-camera TEST=through_the_window
@@ -96,10 +94,10 @@ make test-camera TEST=through_the_window
 To run the Controller within the developer environment:
 
 ```sh
-# With a plugged-in Opal C1 camera
+# With plugged-in Opal C1 webcam
 make run
 
-# With a virtual demo camera
+# With virtual demo camera
 make demo
 ```
 

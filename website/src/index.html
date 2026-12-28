@@ -6,14 +6,14 @@
     <meta name="viewport" content="width=device-width,minimum-scale=1,initial-scale=1">
     <title>C1 Controller — Controls for the Opal C1 webcam on Linux.</title>
     <meta name="author" content="Nathan Lecompte">
-    <meta name="description" content="Controller is a small GTK4/libadwaita application for the first-generation Opal C1 webcam on Linux.">
+    <meta name="description" content="C1 Controller (aka. Controller) is a small GTK4 application for the first-generation Opal C1 webcam.">
     <meta name="keywords" content="opal,c1,controller,controls,nathan,lecompte,natlec,software,linux,gnome,gtk,gtk4,libadwaita">
     <link rel="shortcut icon" href="https://c1.natlec.com/favicon.ico">
     <meta name="theme-color" content="#000">
     <meta property="og:image:width" content="2000">
     <meta property="og:image:height" content="1256">
     <meta property="og:title" content="C1 Controller — Controls for the Opal C1 webcam on Linux.">
-    <meta property="og:description" content="Controller is a small GTK4/libadwaita application for the first-generation Opal C1 webcam on Linux.">
+    <meta property="og:description" content="C1 Controller (aka. Controller) is a small GTK4 application for the first-generation Opal C1 webcam.">
     <meta property="og:url" content="https://c1.natlec.com/">
     <meta property="og:image" content="https://c1.natlec.com/social.png">
     <meta property="og:type" content="website">
@@ -63,8 +63,7 @@
         <section id="info">
             <h3 class="assistive-hide">Information</h3>
             <p>
-                Controller is a small GTK4/libadwaita application for the first-generation Opal C1 webcam to replace 
-                the functionality originally offered by the proprietary Opal Composer software. It currently supports controlling the Opal C1 camera beyond the standard UVC controls, including:
+                C1 Controller (aka. Controller) is a small GTK4 application for the first-generation Opal C1 webcam. It replaces functionality originally offered by Opal's proprietary Composer software, which was only available for macOS at the time. Controller currently extends the Opal C1 controls beyond just UVC (webcam controls included in most operating systems by default), including:
             </p>
             <ul class="list">
                 <li>
@@ -89,7 +88,7 @@
             <h3 class="h4 primary">Installation</h3>
             <ol class="list list-numbered">
                 <li>
-                    <strong class="primary">Download C1 Controller Repository</strong>
+                    <strong class="primary">Download C1 Controller repository</strong>
                     <p>
                         This can also be downloaded and extracted manually from the <a href="https://github.com/natlec/c1-controller" rel="noopener noreferrer" target="_blank">C1 Controller repository on GitHub</a>; otherwise, the following commands should work on most Linux machines:
                     </p>
@@ -105,7 +104,7 @@
                 <li>
                     <strong class="primary">Run install script for udev rules</strong>
                     <p>
-                        Controller requires a custom <a href="https://github.com/natlec/c1-controller/tree/main/udev" rel="noopener noreferrer" target="_blank">udev rule</a> to access the camera's USB device node when uploading the DepthAI firmware to the Opal C1 memory bus. You can install these by running the following command within the root directory of the previously downloaded repository:
+                        Controller requires a custom <a href="https://github.com/natlec/c1-controller/tree/main/udev" rel="noopener noreferrer" target="_blank">udev rule</a> to access the webcam's USB device node when uploading the DepthAI firmware to the memory bus. You can install this by running the following command in the root directory:
                     </p>
                     <code>
                         <pre class="code-comment"># Within root directory > Install custom udev rule</pre>
@@ -115,7 +114,7 @@
                 <li>
                     <strong class="primary">Install latest Flatpak release</strong>
                     <p>
-                        Once the udev rule is installed, you can download and install the latest Flatpak release of Controller as follows:
+                        Once the udev rule is installed, you can download and install the latest Flatpak release as follows:
                     </p>
                     <p>
                         <a class="primary primary-has-tag" href="https://github.com/natlec/c1-controller/releases/latest/download/c1-controller.flatpak" rel="noopener noreferrer" title="Download latest release">
@@ -159,7 +158,7 @@
           "@context": "http://schema.org/",
           "@type": "SoftwareApplication",
           "name": "C1 Controller",
-          "description": "Controller is a small GTK4/libadwaita application for the first-generation Opal C1 webcam on Linux.",
+          "description": "C1 Controller (aka. Controller) is a small GTK4 application for the first-generation Opal C1 webcam.",
           "applicationCategory": "UtilitiesApplication",
           "operatingSystem": "Linux",
           "url": "https://c1.natlec.com",
