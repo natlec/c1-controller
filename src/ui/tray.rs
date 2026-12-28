@@ -45,7 +45,7 @@ impl ksni::Tray for Icon {
         "camera-web-symbolic".into()
     }
 
-    fn activate(&mut self, _x: i32, _y: i32) {
+    fn activate(&mut self, _x: i32, _y: i32, _token: Option<String>) {
         self.send(Event::Toggle);
     }
 
@@ -54,14 +54,16 @@ impl ksni::Tray for Icon {
         vec![
             StandardItem {
                 label: crate::strings::tray::TOGGLE_WINDOW.into(),
-                activate: Box::new(|icon: &mut Self| icon.send(Event::Toggle)),
+                activate: Box::new(|icon: &mut Self, _| {
+                    icon.send(Event::Toggle)
+                }),
                 ..Default::default()
             }
             .into(),
             ksni::MenuItem::Separator,
             StandardItem {
                 label: crate::strings::tray::QUIT.into(),
-                activate: Box::new(|icon: &mut Self| icon.send(Event::Quit)),
+                activate: Box::new(|icon: &mut Self, _| icon.send(Event::Quit)),
                 ..Default::default()
             }
             .into(),
