@@ -47,6 +47,7 @@ a.primary-has-tag span.primary-tag {
 }
 
 .code-comment {
+    font: 400 italic .889em/1.5 'IBM Plex Mono', sans-serif, system-ui;
     color: var(--c-2)
 }
 
