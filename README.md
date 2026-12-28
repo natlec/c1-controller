@@ -1,6 +1,6 @@
 <br>
 <p align="center">
-    <img alt="Controller Logo" src="https://c1.natlec.com/images/logo.png" width="128">
+    <img alt="Controller Logo" src="https://c1.natlec.com/images/logo.png" width="96">
 </p>
 <br>
 <p align="center">
