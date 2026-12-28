@@ -46,11 +46,6 @@ a.primary-has-tag span.primary-tag {
     text-decoration: none
 }
 
-.code-comment {
-    font: 400 italic .889em/1.5 'IBM Plex Mono', sans-serif, system-ui;
-    color: var(--c-2)
-}
-
 .list-numbered {
     counter-reset: item;
 }
@@ -66,16 +61,4 @@ a.primary-has-tag span.primary-tag {
     font: 700 italic 1.44em/1.5 'IBM Plex Mono', sans-serif, system-ui;
     left: -32px;
     top: -4px
-}
-
-footer {
-    display: flex;
-    align-items: center;
-    justify-content: flex-start;
-    gap: 16px
-}
-p.copyright {
-    padding: 0;
-    margin: 0;
-    color: var(--c-2)
 }
