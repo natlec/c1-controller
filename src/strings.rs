@@ -35,7 +35,7 @@ pub mod window {
     pub const MENU_QUIT: &str = "_Quit";
 
     /// The page shown while no camera is connected.
-    pub const NO_CAMERA_TITLE: &str = "No camera found";
+    pub const NO_CAMERA_TITLE: &str = "Camera not found";
     pub const NO_CAMERA_DESCRIPTION: &str = "Connect your Opal C1 webcam";
     pub const NO_CAMERA_RETRY: &str = "Try again";
 }
@@ -202,7 +202,7 @@ pub mod notice {
     pub const COMMAND_COPIED: &str = "Command copied";
 
     pub const BACKGROUND_TITLE: &str = "C1 Controller is still running";
-    pub const BACKGROUND_BODY: &str = "C1 Controller will keep running in the background until you choose 'Quit' from the menu.";
+    pub const BACKGROUND_BODY: &str = "C1 Controller will keep running in the background.";
 
     pub const SLOW_USB: &str = "Camera is on a USB 2 connection, which is too slow for smooth video. Try a USB 3 port or cable.";
     pub const KEEPS_RESTARTING: &str =
@@ -252,7 +252,7 @@ pub mod cause {
 
 /// The status icon's menu.
 pub mod tray {
-    pub const TOGGLE_WINDOW: &str = "Show or Hide Window";
+    pub const TOGGLE_WINDOW: &str = "Open C1 Controller";
     pub const QUIT: &str = "Quit";
 }
 

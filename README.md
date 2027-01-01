@@ -16,13 +16,13 @@
 </p>
 <br>
 <p align="center">
-    <img alt="Screenshot of Controller with a lemon in the viewport and custom focus controls" src="https://c1.natlec.com/images/screenshot.png" width="400">
+    <img alt="Screenshot of Controller with a lemon in the viewport" src="https://c1.natlec.com/images/screenshot.png" width="400">
 </p>
 <br>
 
 ## Introduction
 
-C1 Controller (aka. Controller) is a small GTK4 application for the first-generation Opal C1 webcam. It replaces functionality originally offered by Opal's proprietary Composer software, which was only available for macOS at the time. Controller currently extends the Opal C1 controls beyond just UVC (webcam controls included in most operating systems by default), including:
+C1 Controller (aka. Controller) is a small GTK4 application for the first-generation Opal C1 webcam. It replaces functionality originally offered by Opal's proprietary Composer software, which was only made available for macOS. Controller extends the Opal C1 beyond just UVC functionality, which is included in most operating systems by default. The controls currently supported by Controller include:
 - **Output resolution:** 720p, 1080p, 1440p, or 4K.
 - **Exposure:** Mode, time, and gain in manual mode.
 - **Focus:** Automatic or manual.
