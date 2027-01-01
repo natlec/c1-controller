@@ -1,6 +1,6 @@
 [package]
 name = "c1-controller"
-version = "1.4.3"
+version = "1.4.4"
 edition = "2024"
 description = "Controls for the Opal C1 webcam on Linux."
 license = "MIT"
@@ -18,7 +18,7 @@ soup = { version = "0.9.0", package = "soup3" }
 lzma-rs = "0.3.0"
 glib-unix = "0.22.8"
 ksni = { version = "0.4.0", default-features = false, features = ["blocking", "zruntime"] }
-thiserror = "2.0.21"
+thiserror = "2.0.27"
 rusb = "0.9.4"
 gst = { package = "gstreamer", version = "0.25" }
 

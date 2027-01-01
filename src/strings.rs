@@ -202,7 +202,8 @@ pub mod notice {
     pub const COMMAND_COPIED: &str = "Command copied";
 
     pub const BACKGROUND_TITLE: &str = "C1 Controller is still running";
-    pub const BACKGROUND_BODY: &str = "C1 Controller will keep running in the background.";
+    pub const BACKGROUND_BODY: &str =
+        "C1 Controller will keep running in the background.";
 
     pub const SLOW_USB: &str = "Camera is on a USB 2 connection, which is too slow for smooth video. Try a USB 3 port or cable.";
     pub const KEEPS_RESTARTING: &str =

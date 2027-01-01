@@ -63,3 +63,44 @@ a.primary-has-tag span.primary-tag {
     left: -32px;
     top: -4px
 }
+
+.c1-logo-box {
+    display: block;
+    position: relative;
+    border-radius: 100%;
+    padding: 1px;
+    margin: -1px;
+    width: 48px;
+    height: 48px;
+    cursor: pointer;
+}
+.c1-logo-camera,
+.c1-logo-disc  {
+    position: absolute;
+    display: block;
+    left: 0;
+    top: 0;
+}
+.c1-logo-camera {
+    transform: scale(1.0);
+    z-index: 2;
+    transition: .4s ease;
+}
+.c1-logo-disc {
+    transform: rotate(0);
+    z-index: 1;
+    transition: .8s ease;
+}
+.c1-logo-box:hover .c1-logo-camera {
+    transform: scale(1.1);
+    transition: .2s ease;
+}
+.c1-logo-box:active .c1-logo-camera {
+    transform: scale(0.9);
+    transition: .05s ease;
+}
+.c1-logo-box:hover .c1-logo-disc,
+.c1-logo-box:active .c1-logo-disc {
+    transform: rotate(720deg);
+    transition: .8s ease;
+}
